@@ -1,38 +1,40 @@
-use crate::interner::CommandInterner;
+use crate::fxhash::FxHashMap;
+use crate::interner::{CmdId, CommandInterner};
 use crate::radix::{CommandStats, RadixTrie};
-use std::collections::HashMap;
 use std::path::{Component, Path};
 
-/// Nó da árvore de diretórios: cada segmento de caminho tem sua própria RadixTrie de comandos.
-#[derive(Debug, Default)]
+/// Nó da arena de diretórios: cada segmento de caminho tem sua própria RadixTrie de comandos.
+#[derive(Debug)]
 struct DirNode {
+    full_path: Box<str>,
+    parent: Option<usize>,
     trie: RadixTrie,
-    children: HashMap<String, DirNode>,
+    children: FxHashMap<Box<str>, usize>,
 }
 
-/// Contexto de tries resolvido em uma única travessia de `pwd` sem alocações.
+/// Contexto de tries resolvido via índice direto `by_path` (O(1)) ou travessia fallback.
 pub(crate) struct DirContext<'a> {
-    exact: Option<&'a RadixTrie>,
-    parent_node: Option<&'a DirNode>,
-    self_name: Option<&'a str>,
+    nodes: &'a [DirNode],
+    exact_idx: Option<usize>,
+    parent_idx: Option<usize>,
 }
 
 impl<'a> DirContext<'a> {
     #[inline]
     pub fn exact(&self) -> Option<&'a RadixTrie> {
-        self.exact
+        self.exact_idx.map(|idx| &self.nodes[idx].trie)
     }
 
     #[inline]
     pub fn parent(&self) -> Option<&'a RadixTrie> {
-        self.parent_node.map(|n| &n.trie)
+        self.parent_idx.map(|idx| &self.nodes[idx].trie)
     }
 
     pub fn for_each_sibling(&self, mut f: impl FnMut(&'a RadixTrie)) {
-        if let (Some(parent), Some(self_name)) = (self.parent_node, self.self_name) {
-            for (name, sibling) in &parent.children {
-                if name != self_name {
-                    f(&sibling.trie);
+        if let Some(p_idx) = self.parent_idx {
+            for &child_idx in self.nodes[p_idx].children.values() {
+                if Some(child_idx) != self.exact_idx {
+                    f(&self.nodes[child_idx].trie);
                 }
             }
         }
@@ -40,18 +42,44 @@ impl<'a> DirContext<'a> {
 }
 
 /// Árvore de dois níveis:
-/// - Nível 1: Hierarquia de diretórios ($PWD)
+/// - Nível 1: Hierarquia de diretórios ($PWD) em arena + índice hash O(1) `by_path`
 /// - Nível 2: RadixTrie de comandos internados por diretório + fallback global
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DirTree {
     interner: CommandInterner,
-    root: DirNode,
+    nodes: Vec<DirNode>,
+    by_path: FxHashMap<Box<str>, usize>,
     global: RadixTrie,
+}
+
+impl Default for DirTree {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DirTree {
     pub fn new() -> Self {
-        Self::default()
+        Self::from_interner(CommandInterner::new())
+    }
+
+    /// Constrói uma `DirTree` vazia reutilizando um [`CommandInterner`] pré-populado (ex.: Snapshot v3).
+    pub fn from_interner(interner: CommandInterner) -> Self {
+        let root_path: Box<str> = "/".into();
+        let root = DirNode {
+            full_path: root_path.clone(),
+            parent: None,
+            trie: RadixTrie::new(),
+            children: FxHashMap::default(),
+        };
+        let mut by_path = FxHashMap::default();
+        by_path.insert(root_path, 0);
+        Self {
+            interner,
+            nodes: vec![root],
+            by_path,
+            global: RadixTrie::new(),
+        }
     }
 
     #[inline]
@@ -60,53 +88,96 @@ impl DirTree {
     }
 
     #[inline]
+    pub(crate) fn interner_mut(&mut self) -> &mut CommandInterner {
+        &mut self.interner
+    }
+
+    #[inline]
     pub(crate) fn global_trie(&self) -> &RadixTrie {
         &self.global
     }
 
-    /// Resolve em uma única travessia o diretório exato, o diretório pai e seus irmãos, sem alocar.
-    pub(crate) fn resolve_context<'a>(&'a self, pwd: &'a str) -> DirContext<'a> {
-        let mut parent_node: Option<&DirNode> = None;
-        let mut cur: Option<&DirNode> = Some(&self.root);
-        let mut last_seg: Option<&'a str> = None;
+    /// Resolve em O(1) via `by_path` quando `pwd` já existe na árvore; caso contrário,
+    /// percorre os componentes para preservar exatamente `parent()` e `for_each_sibling()`.
+    pub(crate) fn resolve_context(&self, pwd: &str) -> DirContext<'_> {
+        let mut norm_buf = String::new();
+        let norm = normalize_pwd(pwd, &mut norm_buf);
 
+        if let Some(&idx) = self.by_path.get(norm) {
+            return DirContext {
+                nodes: &self.nodes,
+                exact_idx: Some(idx),
+                parent_idx: self.nodes[idx].parent,
+            };
+        }
+
+        let mut parent_idx: Option<usize> = None;
+        let mut cur_idx: Option<usize> = Some(0);
         for comp in Path::new(pwd).components() {
             if let Component::Normal(os) = comp {
                 if let Some(seg) = os.to_str() {
-                    parent_node = cur;
-                    cur = cur.and_then(|n| n.children.get(seg));
-                    last_seg = Some(seg);
+                    parent_idx = cur_idx;
+                    cur_idx = cur_idx.and_then(|idx| self.nodes[idx].children.get(seg).copied());
                 }
             }
         }
 
         DirContext {
-            exact: cur.map(|n| &n.trie),
-            parent_node,
-            self_name: last_seg,
+            nodes: &self.nodes,
+            exact_idx: cur_idx,
+            parent_idx,
         }
     }
 
     /// Registra a execução de um comando em um diretório específico (e também no índice global).
     pub fn record(&mut self, pwd: &str, cmd: &str, ts: u64, exit_code: i32) {
+        self.record_with_id(pwd, cmd, ts, exit_code);
+    }
+
+    /// Registra a execução de um comando e retorna seu [`CmdId`].
+    pub(crate) fn record_with_id(
+        &mut self,
+        pwd: &str,
+        cmd: &str,
+        ts: u64,
+        exit_code: i32,
+    ) -> CmdId {
         let id = self.interner.intern(cmd);
         self.global.insert(cmd, id, ts, exit_code);
 
         if !pwd.is_empty() {
-            let dir_node = Self::get_or_create_node(&mut self.root, pwd);
-            dir_node.trie.insert(cmd, id, ts, exit_code);
+            let node_idx = self.ensure_dir(pwd);
+            self.nodes[node_idx].trie.insert(cmd, id, ts, exit_code);
         }
+        id
     }
 
     /// Registra apenas no índice global (usado p.ex. na importação do ~/.bash_history).
     pub fn record_global_only(&mut self, cmd: &str, ts: u64, exit_code: i32) {
+        self.record_global_only_with_id(cmd, ts, exit_code);
+    }
+
+    /// Registra apenas no índice global e retorna o [`CmdId`].
+    pub(crate) fn record_global_only_with_id(
+        &mut self,
+        cmd: &str,
+        ts: u64,
+        exit_code: i32,
+    ) -> CmdId {
         let id = self.interner.intern(cmd);
         self.global.insert(cmd, id, ts, exit_code);
+        id
     }
 
     /// Insere estatísticas consolidadas diretamente no índice global (sem duplicar em diretórios).
     pub fn insert_global_stats(&mut self, cmd: &str, stats: CommandStats) {
         let id = self.interner.intern(cmd);
+        self.global.insert_stats(cmd, id, stats);
+    }
+
+    /// Insere estatísticas globais usando um [`CmdId`] já internado (Snapshot v3).
+    pub fn insert_global_with_id(&mut self, id: CmdId, stats: CommandStats) {
+        let cmd = self.interner.get(id);
         self.global.insert_stats(cmd, id, stats);
     }
 
@@ -116,8 +187,70 @@ impl DirTree {
             return;
         }
         let id = self.interner.intern(cmd);
-        let dir_node = Self::get_or_create_node(&mut self.root, pwd);
-        dir_node.trie.insert_stats(cmd, id, stats);
+        self.insert_dir_with_id(pwd, id, stats);
+    }
+
+    /// Insere estatísticas de diretório usando um [`CmdId`] já internado.
+    pub fn insert_dir_with_id(&mut self, pwd: &str, id: CmdId, stats: CommandStats) {
+        if pwd.is_empty() {
+            return;
+        }
+        let node_idx = self.ensure_dir(pwd);
+        self.insert_dir_node_with_id(node_idx, id, stats);
+    }
+
+    /// Insere estatísticas diretamente em um nó de diretório da arena pelo índice.
+    #[inline]
+    pub(crate) fn insert_dir_node_with_id(
+        &mut self,
+        node_idx: usize,
+        id: CmdId,
+        stats: CommandStats,
+    ) {
+        let cmd = self.interner.get(id);
+        self.nodes[node_idx].trie.insert_stats(cmd, id, stats);
+    }
+
+    /// Garante a criação do nó correspondente a `pwd` e retorna seu índice na arena.
+    pub(crate) fn ensure_dir(&mut self, pwd: &str) -> usize {
+        let mut norm_buf = String::new();
+        let norm = normalize_pwd(pwd, &mut norm_buf);
+        if let Some(&idx) = self.by_path.get(norm) {
+            return idx;
+        }
+
+        let mut cur_idx = 0usize;
+        let mut path_buf = String::from("/");
+
+        for comp in Path::new(pwd).components() {
+            if let Component::Normal(os) = comp {
+                if let Some(seg) = os.to_str() {
+                    if path_buf.len() > 1 {
+                        path_buf.push('/');
+                    }
+                    path_buf.push_str(seg);
+
+                    if let Some(&next_idx) = self.nodes[cur_idx].children.get(seg) {
+                        cur_idx = next_idx;
+                    } else {
+                        let new_idx = self.nodes.len();
+                        let seg_box: Box<str> = seg.into();
+                        let full_box: Box<str> = path_buf.as_str().into();
+                        self.nodes.push(DirNode {
+                            full_path: full_box.clone(),
+                            parent: Some(cur_idx),
+                            trie: RadixTrie::new(),
+                            children: FxHashMap::default(),
+                        });
+                        self.nodes[cur_idx].children.insert(seg_box, new_idx);
+                        self.by_path.insert(full_box, new_idx);
+                        cur_idx = new_idx;
+                    }
+                }
+            }
+        }
+
+        cur_idx
     }
 
     /// Itera sobre todos os comandos e estatísticas do índice global.
@@ -127,10 +260,77 @@ impl DirTree {
         });
     }
 
+    /// Itera sobre todos os `(CmdId, CommandStats)` do índice global (sem lookup de string).
+    pub(crate) fn for_each_global_ids(&self, f: impl FnMut(CmdId, CommandStats)) {
+        self.global.for_each_entry(f);
+    }
+
+    /// Itera sobre todos os comandos globais incluindo [`CmdId`].
+    pub(crate) fn for_each_global_with_id(&self, mut f: impl FnMut(CmdId, &str, CommandStats)) {
+        self.global.for_each_entry(|id, stats| {
+            f(id, self.interner.get(id), stats);
+        });
+    }
+
     /// Itera sobre todos os pares `(pwd, cmd, stats)` armazenados por diretório.
     pub fn for_each_dir_entry(&self, mut f: impl FnMut(&str, &str, CommandStats)) {
-        let mut path_buf = String::from("/");
-        Self::walk_dir_entries(&self.root, &self.interner, &mut path_buf, &mut f);
+        for node in &self.nodes {
+            if !node.trie.is_empty() {
+                let pwd = node.full_path.as_ref();
+                node.trie.for_each_entry(|id, stats| {
+                    f(pwd, self.interner.get(id), stats);
+                });
+            }
+        }
+    }
+
+    /// Itera sobre cada diretório não vazio agrupando sua `RadixTrie` (Snapshot v3).
+    pub(crate) fn for_each_dir_grouped<'a>(&'a self, mut f: impl FnMut(&'a str, &'a RadixTrie)) {
+        for node in &self.nodes {
+            if !node.trie.is_empty() {
+                f(node.full_path.as_ref(), &node.trie);
+            }
+        }
+    }
+
+    /// Busca exata de estatísticas para `(cmd, id)` em uma trie específica.
+    pub(crate) fn find_trie_stats(
+        trie: &RadixTrie,
+        cmd: &str,
+        id: CmdId,
+    ) -> Option<CommandStats> {
+        let node = trie.find_prefix_root(cmd)?;
+        let (eid, stats) = node.entry()?;
+        if eid == id {
+            Some(stats)
+        } else {
+            None
+        }
+    }
+
+    /// Retorna `(total_directories, top_directories)` ordenados por quantidade de comandos únicos.
+    pub(crate) fn dir_stats_summary(&self, limit: usize) -> (usize, Vec<(String, usize)>) {
+        let mut dirs = Vec::new();
+        for node in &self.nodes {
+            if !node.trie.is_empty() {
+                dirs.push((node.full_path.to_string(), node.trie.len()));
+            }
+        }
+        let total = dirs.len();
+        dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        dirs.truncate(limit);
+        (total, dirs)
+    }
+
+    /// Retorna os `limit` comandos mais frequentes do índice global.
+    pub(crate) fn top_global_commands(&self, limit: usize) -> Vec<(String, u32)> {
+        let mut cmds = Vec::with_capacity(self.global.len());
+        self.global.for_each_entry(|id, stats| {
+            cmds.push((self.interner.get(id).to_string(), stats.count));
+        });
+        cmds.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        cmds.truncate(limit);
+        cmds
     }
 
     /// Consulta comandos no diretório exato ($PWD).
@@ -172,43 +372,39 @@ impl DirTree {
             .map(|(id, stats)| (self.interner.get(id).to_string(), stats))
             .collect()
     }
+}
 
-    fn get_or_create_node<'a>(root: &'a mut DirNode, pwd: &str) -> &'a mut DirNode {
-        let mut cur = root;
-        for comp in Path::new(pwd).components() {
-            if let Component::Normal(os) = comp {
-                if let Some(seg) = os.to_str() {
-                    if !cur.children.contains_key(seg) {
-                        cur.children.insert(seg.to_owned(), DirNode::default());
-                    }
-                    cur = cur.children.get_mut(seg).unwrap();
+#[inline]
+fn is_already_normalized(pwd: &str) -> bool {
+    if pwd == "/" {
+        return true;
+    }
+    pwd.starts_with('/')
+        && !pwd.ends_with('/')
+        && !pwd.contains("//")
+        && !pwd.contains("/./")
+        && !pwd.contains("/../")
+        && !pwd.ends_with("/.")
+        && !pwd.ends_with("/..")
+}
+
+fn normalize_pwd<'a>(pwd: &'a str, scratch: &'a mut String) -> &'a str {
+    if is_already_normalized(pwd) {
+        return pwd;
+    }
+    scratch.clear();
+    scratch.push('/');
+    for comp in Path::new(pwd).components() {
+        if let Component::Normal(os) = comp {
+            if let Some(seg) = os.to_str() {
+                if scratch.len() > 1 {
+                    scratch.push('/');
                 }
+                scratch.push_str(seg);
             }
         }
-        cur
     }
-
-    fn walk_dir_entries(
-        node: &DirNode,
-        interner: &CommandInterner,
-        path_buf: &mut String,
-        f: &mut impl FnMut(&str, &str, CommandStats),
-    ) {
-        if !node.trie.is_empty() {
-            node.trie.for_each_entry(|id, stats| {
-                f(path_buf.as_str(), interner.get(id), stats);
-            });
-        }
-        for (name, child) in &node.children {
-            let prev_len = path_buf.len();
-            if path_buf.len() > 1 {
-                path_buf.push('/');
-            }
-            path_buf.push_str(name);
-            Self::walk_dir_entries(child, interner, path_buf, f);
-            path_buf.truncate(prev_len);
-        }
-    }
+    scratch.as_str()
 }
 
 #[cfg(test)]
@@ -254,20 +450,25 @@ mod tests {
     }
 
     #[test]
-    fn resolve_context_finds_exact_parent_and_siblings() {
+    fn resolve_context_o1_lookup_and_normalization() {
         let mut tree = DirTree::new();
-        tree.record("/ws/group/proj_a", "cargo test", 100, 0);
-        tree.record("/ws/group/proj_b", "cargo build", 200, 0);
+        tree.record("/ws/group/proj_a/", "cargo test", 100, 0);
+        tree.record("/ws/./group//proj_b", "cargo build", 200, 0);
         tree.record("/ws/group", "ls -la", 150, 0);
 
         let exact = tree.query_exact("/ws/group/proj_a", "cargo");
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].0, "cargo test");
 
+        // Trailing slash and redundant `./` resolve to the exact same node in O(1).
+        let exact_trailing = tree.query_exact("/ws/group/./proj_a/", "cargo");
+        assert_eq!(exact_trailing.len(), 1);
+        assert_eq!(exact_trailing[0].0, "cargo test");
+
         let nearby = tree.query_nearby("/ws/group/proj_a", "");
         assert_eq!(nearby.len(), 2);
 
-        // Missing leaf directory still sees parent & siblings.
+        // Missing leaf directory still sees parent & siblings via fallback walk.
         let nearby_unseen = tree.query_nearby("/ws/group/unseen", "cargo");
         assert_eq!(nearby_unseen.len(), 2);
     }

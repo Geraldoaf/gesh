@@ -1,5 +1,5 @@
-use ble_engine::config::EngineConfig;
-use ble_engine::Engine;
+use gesh_engine::config::EngineConfig;
+use gesh_engine::Engine;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::{BufWriter, Write};
@@ -255,4 +255,148 @@ fn main() {
         snap_samples,
         &format!("(global={snap_global})"),
     );
+
+    // (f) suggest_fuzzy: fallback token search across 7,100 unique commands
+    let cross_dir_engine = Engine::open(
+        ds.db_path.clone(),
+        EngineConfig {
+            strict_dir: false,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("open cross_dir_engine");
+    bench_suggest(
+        &cross_dir_engine,
+        &ds.pwd,
+        "cargo pkg_042",
+        ds.now_secs,
+        100,
+        "suggest_fuzzy",
+    );
+
+    // (g) suggest_markov: transition-aware suggestion with prev_cmd
+    for i in 0..50u64 {
+        engine.record_at_with_prev(
+            &ds.pwd,
+            Some("git add ."),
+            &format!("git commit -m msg_{i}"),
+            ds.now_secs - i,
+            0,
+        );
+    }
+    for _ in 0..10 {
+        black_box(engine.suggest_at_with_prev(&ds.pwd, Some("git add ."), "git ", ds.now_secs, 10));
+    }
+    let mut markov_samples = Vec::with_capacity(200);
+    let mut markov_cnt = 0;
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        let res = engine.suggest_at_with_prev(
+            black_box(&ds.pwd),
+            black_box(Some("git add .")),
+            black_box("git "),
+            ds.now_secs,
+            10,
+        );
+        let dt = t0.elapsed();
+        markov_cnt = res.len();
+        black_box(res);
+        markov_samples.push(dt);
+    }
+    report_stats(
+        "suggest_markov",
+        markov_samples,
+        &format!("(results={markov_cnt})"),
+    );
+
+    // (h) suggest_stack: unseen project directory inheriting stack trie via Cargo.toml
+    let mut stack_engine = Engine::open(
+        ds.db_path.clone(),
+        EngineConfig {
+            strict_dir: false,
+            ..EngineConfig::default()
+        },
+    )
+    .expect("open stack_engine");
+    let rust_a = ds._tempdir.path().join("stack_rust_a");
+    let rust_unseen = ds._tempdir.path().join("stack_rust_unseen");
+    fs::create_dir_all(&rust_a).expect("create rust_a");
+    fs::create_dir_all(&rust_unseen).expect("create rust_unseen");
+    fs::write(rust_a.join("Cargo.toml"), "[package]\nname=\"a\"\n").expect("write Cargo.toml");
+    fs::write(rust_unseen.join("Cargo.toml"), "[package]\nname=\"b\"\n").expect("write Cargo.toml");
+    let rust_a_str = rust_a.to_string_lossy().into_owned();
+    let rust_unseen_str = rust_unseen.to_string_lossy().into_owned();
+    for i in 0..20u64 {
+        stack_engine.record_at(
+            &rust_a_str,
+            &format!("cargo nextest run -p crate_{i}"),
+            ds.now_secs - i,
+            0,
+        );
+    }
+    bench_suggest(
+        &stack_engine,
+        &rust_unseen_str,
+        "cargo ",
+        ds.now_secs,
+        200,
+        "suggest_stack",
+    );
+
+    // (i) reload_tail: incremental WAL tail sync across two Engine instances (10 new events/iter)
+    let tail_db = ds._tempdir.path().join("tail_bench.jsonl");
+    let mut writer = Engine::open(tail_db.clone(), EngineConfig::default()).expect("open writer");
+    writer.record_at(&ds.pwd, "cargo check", ds.now_secs, 0);
+    let mut reader = Engine::open(tail_db, EngineConfig::default()).expect("open reader");
+    let tail_iters = 50;
+    let mut tail_samples = Vec::with_capacity(tail_iters);
+    let mut total_reloaded = 0usize;
+    for iter in 0..tail_iters {
+        for j in 0..10 {
+            writer.record_at_with_prev(
+                &ds.pwd,
+                Some("cargo check"),
+                &format!("cargo test -p mod_{iter}_{j}"),
+                ds.now_secs + ((iter * 10 + j) as u64),
+                0,
+            );
+        }
+        let t0 = Instant::now();
+        let n = reader.reload_tail().expect("reload_tail");
+        let dt = t0.elapsed();
+        total_reloaded += n;
+        black_box(n);
+        tail_samples.push(dt);
+    }
+    report_stats(
+        "reload_tail",
+        tail_samples,
+        &format!("(reloaded={total_reloaded})"),
+    );
+
+    let snap_bytes = fs::metadata(ds.db_path.with_file_name("snapshot.bin"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let (vm_rss, vm_hwm) = read_proc_mem_status();
+    println!(
+        "snapshot_v3_bytes={snap_bytes}  VmRSS={}  VmHWM={}",
+        vm_rss.as_deref().unwrap_or("n/a"),
+        vm_hwm.as_deref().unwrap_or("n/a")
+    );
+}
+
+fn read_proc_mem_status() -> (Option<String>, Option<String>) {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return (None, None);
+    };
+    let mut rss = None;
+    let mut hwm = None;
+    for line in status.lines() {
+        if let Some(val) = line.strip_prefix("VmRSS:") {
+            rss = Some(val.trim().to_string());
+        } else if let Some(val) = line.strip_prefix("VmHWM:") {
+            hwm = Some(val.trim().to_string());
+        }
+    }
+    (rss, hwm)
 }

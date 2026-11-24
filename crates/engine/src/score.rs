@@ -80,16 +80,83 @@ pub fn is_valid_cd_for_pwd_with_home(cmd: &str, pwd: &str, home_dir: Option<&Pat
         return true;
     }
 
-    if let Some(after_tilde) = unquoted.strip_prefix("~/") {
-        if let Some(home) = home_dir {
-            home.join(after_tilde).is_dir()
+    resolve_target_path(unquoted, pwd, home_dir).is_none_or(|p| p.is_dir())
+}
+
+/// Fator multiplicador de validade do caminho de destino relativo a `pwd`:
+/// - `cd <dir>` inexistente -> `0.0` (descartado)
+/// - comandos de leitura/inspeção (`cat`, `bat`, `less`, `head`, `tail`, `ls`, `rm`, `source`, `.`)
+///   cujo primeiro argumento de caminho não existe -> `0.25`
+/// - comandos de edição/criação e demais comandos -> `1.0`
+pub fn path_validity_factor(cmd: &str, pwd: &str, home_dir: Option<&Path>) -> f64 {
+    let trimmed = cmd.trim();
+    if trimmed.starts_with("cd ") {
+        return if is_valid_cd_for_pwd_with_home(trimmed, pwd, home_dir) {
+            1.0
         } else {
-            true
+            0.0
+        };
+    }
+
+    let mut parts = trimmed.split_whitespace();
+    let Some(verb) = parts.next() else {
+        return 1.0;
+    };
+
+    let is_read_inspect = matches!(
+        verb,
+        "cat" | "bat" | "less" | "head" | "tail" | "ls" | "rm" | "source" | "."
+    );
+    if !is_read_inspect {
+        return 1.0;
+    }
+
+    let mut skip_next_value = false;
+    for raw_arg in parts {
+        if matches!(raw_arg, "|" | "||" | "&&" | ";" | ">" | ">>" | "<" | "2>") {
+            break;
         }
+        if skip_next_value {
+            skip_next_value = false;
+            continue;
+        }
+        if raw_arg.starts_with('-') {
+            // Flags like `head -n 20 file.txt` or `tail -c 100 file.txt` take a numeric count next.
+            if matches!(raw_arg, "-n" | "-c" | "--lines" | "--bytes") {
+                skip_next_value = true;
+            }
+            continue;
+        }
+
+        let unquoted = strip_matching_quotes(raw_arg);
+        if unquoted.is_empty()
+            || unquoted == "-"
+            || unquoted.contains('$')
+            || unquoted.contains('`')
+            || unquoted.contains('*')
+            || unquoted.contains('?')
+        {
+            return 1.0;
+        }
+
+        return match resolve_target_path(unquoted, pwd, home_dir) {
+            Some(resolved) if !resolved.exists() => 0.25,
+            _ => 1.0,
+        };
+    }
+
+    1.0
+}
+
+fn resolve_target_path(unquoted: &str, pwd: &str, home_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(after_tilde) = unquoted.strip_prefix("~/") {
+        home_dir.map(|home| home.join(after_tilde))
+    } else if unquoted == "~" {
+        home_dir.map(Path::to_path_buf)
     } else if Path::new(unquoted).is_absolute() {
-        Path::new(unquoted).is_dir()
+        Some(PathBuf::from(unquoted))
     } else {
-        Path::new(pwd).join(unquoted).is_dir()
+        Some(Path::new(pwd).join(unquoted))
     }
 }
 
@@ -143,6 +210,33 @@ mod tests {
         assert!(!is_valid_cd_for_pwd("cd NaoExiste", pwd));
         assert!(is_valid_cd_for_pwd("cd -", pwd));
         assert!(is_valid_cd_for_pwd("ls -la", pwd));
+    }
+
+    #[test]
+    fn path_validity_factor_distinguishes_cd_read_and_edit_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let existing_file = dir.path().join("notes.txt");
+        std::fs::write(&existing_file, "hello").unwrap();
+
+        let pwd = dir.path().to_str().unwrap();
+
+        assert_eq!(path_validity_factor("cd sub", pwd, None), 1.0);
+        assert_eq!(path_validity_factor("cd missing", pwd, None), 0.0);
+
+        assert_eq!(path_validity_factor("cat notes.txt", pwd, None), 1.0);
+        assert_eq!(path_validity_factor("cat missing.txt", pwd, None), 0.25);
+        assert_eq!(path_validity_factor("head -n 20 missing.txt", pwd, None), 0.25);
+        assert_eq!(path_validity_factor("ls -la sub", pwd, None), 1.0);
+        assert_eq!(path_validity_factor("ls -la missing", pwd, None), 0.25);
+        assert_eq!(path_validity_factor("ls -la", pwd, None), 1.0);
+        assert_eq!(path_validity_factor(". missing.sh", pwd, None), 0.25);
+
+        // Edit/create commands must never be penalized even if target doesn't exist yet.
+        assert_eq!(path_validity_factor("nvim brand_new.rs", pwd, None), 1.0);
+        assert_eq!(path_validity_factor("touch new_file.txt", pwd, None), 1.0);
+        assert_eq!(path_validity_factor("mkdir new_dir", pwd, None), 1.0);
     }
 
     #[test]

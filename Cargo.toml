@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
     "crates/engine",
-    "crates/ffi",
     "crates/cli",
 ]
 

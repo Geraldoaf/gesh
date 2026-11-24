@@ -348,7 +348,7 @@ mod tests {
         let mut trie = RadixTrie::new();
 
         let c1 = "cd Documentos/Projetos/ble";
-        let c2 = "cd Documentos/Projetos/gesh";
+        let c2 = "cd Documentos/Projetos/app";
         let c3 = "cd /tmp";
         let c4 = "cargo test";
 
