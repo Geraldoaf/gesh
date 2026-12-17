@@ -1,9 +1,7 @@
 use crate::editor::{EditorAction, LineEditor};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal;
-use gesh_engine::{
-    config::EngineConfig, write_prepared_snapshot, Engine, PreparedSnapshot,
-};
+use gesh_engine::{config::EngineConfig, write_prepared_snapshot, Engine, PreparedSnapshot};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -225,8 +223,7 @@ impl Drop for TerminalPanicHookGuard {
         if slot.depth == 0 {
             let _wrapper = std::panic::take_hook();
             if let Some(prev_cell) = slot.prev.take() {
-                if let Some(prev_hook) =
-                    prev_cell.lock().unwrap_or_else(|e| e.into_inner()).take()
+                if let Some(prev_hook) = prev_cell.lock().unwrap_or_else(|e| e.into_inner()).take()
                 {
                     std::panic::set_hook(prev_hook);
                 }
@@ -262,6 +259,9 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
     cmd.arg("--rcfile");
     cmd.arg(rc_file.path());
     cmd.arg("-i");
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.cwd(cwd);
+    }
     cmd.env("GESH_ACTIVE", "1");
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("GESH_BIN", &exe);
@@ -360,8 +360,7 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                     for ev in events.drain(..) {
                         match ev {
                             OscEvent::Pwd(new_pwd) => {
-                                let mut st =
-                                    state_reader.lock().unwrap_or_else(|e| e.into_inner());
+                                let mut st = state_reader.lock().unwrap_or_else(|e| e.into_inner());
                                 st.pwd = new_pwd.clone();
                                 st.dir_history.on_pwd(new_pwd);
                             }
@@ -399,8 +398,8 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                                 }
                             }
                             OscEvent::PromptReady => {
-                                let eng_arc = cached_engine
-                                    .get_or_insert_with(|| slot_reader.get_or_wait());
+                                let eng_arc =
+                                    cached_engine.get_or_insert_with(|| slot_reader.get_or_wait());
                                 {
                                     let mut eng =
                                         eng_arc.write().unwrap_or_else(|e| e.into_inner());
@@ -512,36 +511,26 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                     editor.set_terminal_size(new_cols, new_rows);
                     if ShellMode::from_u8(mode.load(Ordering::Acquire)) == ShellMode::PromptEditing
                     {
-                        let pwd = state
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .pwd
-                            .clone();
+                        let pwd = state.lock().unwrap_or_else(|e| e.into_inner()).pwd.clone();
                         editor.render(&mut stdout, &pwd, true)?;
                     }
                 }
-                Event::Paste(text) => {
-                    match ShellMode::from_u8(mode.load(Ordering::Acquire)) {
-                        ShellMode::Passthrough => {
-                            let _ = pty_writer.write_all(text.as_bytes());
-                            let _ = pty_writer.flush();
-                        }
-                        ShellMode::PromptEditing => {
-                            let pwd = state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .pwd
-                                .clone();
-                            let eng_arc =
-                                cached_engine.get_or_insert_with(|| engine_slot.get_or_wait());
-                            {
-                                let eng = eng_arc.read().unwrap_or_else(|e| e.into_inner());
-                                editor.handle_paste(&text, &eng, &pwd);
-                            }
-                            editor.render(&mut stdout, &pwd, true)?;
-                        }
+                Event::Paste(text) => match ShellMode::from_u8(mode.load(Ordering::Acquire)) {
+                    ShellMode::Passthrough => {
+                        let _ = pty_writer.write_all(text.as_bytes());
+                        let _ = pty_writer.flush();
                     }
-                }
+                    ShellMode::PromptEditing => {
+                        let pwd = state.lock().unwrap_or_else(|e| e.into_inner()).pwd.clone();
+                        let eng_arc =
+                            cached_engine.get_or_insert_with(|| engine_slot.get_or_wait());
+                        {
+                            let eng = eng_arc.read().unwrap_or_else(|e| e.into_inner());
+                            editor.handle_paste(&text, &eng, &pwd);
+                        }
+                        editor.render(&mut stdout, &pwd, true)?;
+                    }
+                },
                 Event::Key(key) => {
                     match ShellMode::from_u8(mode.load(Ordering::Acquire)) {
                         ShellMode::Passthrough => {
@@ -554,8 +543,7 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                             let alt = key.modifiers.contains(KeyModifiers::ALT);
                             if alt && matches!(key.code, KeyCode::Left | KeyCode::Right) {
                                 let (pwd, nav_target) = {
-                                    let mut st =
-                                        state.lock().unwrap_or_else(|e| e.into_inner());
+                                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                                     let target = if key.code == KeyCode::Left {
                                         st.dir_history.go_back()
                                     } else {
@@ -564,11 +552,9 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                                     (st.pwd.clone(), target)
                                 };
                                 if let Some(target_dir) = nav_target {
-                                    let cd_cmd =
-                                        format!("cd -- {}", shell_escape_arg(&target_dir));
-                                    editor.set_prompt_col(
-                                        prompt_col_atomic.load(Ordering::Acquire),
-                                    );
+                                    let cd_cmd = format!("cd -- {}", shell_escape_arg(&target_dir));
+                                    editor
+                                        .set_prompt_col(prompt_col_atomic.load(Ordering::Acquire));
                                     editor.render_exit(&mut stdout, &pwd, Some(&cd_cmd), true)?;
                                     stdout.write_all(b"\x1b[?2004l")?;
                                     stdout.flush()?;
@@ -580,11 +566,7 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                                 continue;
                             }
 
-                            let pwd = state
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .pwd
-                                .clone();
+                            let pwd = state.lock().unwrap_or_else(|e| e.into_inner()).pwd.clone();
                             let eng_arc =
                                 cached_engine.get_or_insert_with(|| engine_slot.get_or_wait());
                             let action = {
@@ -732,9 +714,8 @@ fn generate_osc_token() -> std::io::Result<String> {
             .unwrap_or_default();
         let pid = std::process::id() as u64;
         let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let hi = (now.as_nanos() as u64)
-            ^ pid.rotate_left(17)
-            ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
+        let hi =
+            (now.as_nanos() as u64) ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
         let lo = ((now.as_nanos() >> 64) as u64) ^ now.as_secs().rotate_left(31) ^ seq;
         raw[..8].copy_from_slice(&hi.to_le_bytes());
         raw[8..].copy_from_slice(&lo.to_le_bytes());
@@ -815,10 +796,7 @@ fn write_temp_rcfile_in(dir: &Path) -> std::io::Result<TempRcFile> {
     write_temp_rcfile_in_with_token(dir, None)
 }
 
-fn write_temp_rcfile_in_with_token(
-    dir: &Path,
-    token: Option<&str>,
-) -> std::io::Result<TempRcFile> {
+fn write_temp_rcfile_in_with_token(dir: &Path, token: Option<&str>) -> std::io::Result<TempRcFile> {
     static RC_SEQ: AtomicU64 = AtomicU64::new(0);
     ensure_private_dir(dir)?;
 
@@ -1535,10 +1513,7 @@ mod tests {
             &mut events,
         );
         assert_eq!(visible, b"\x1b]7;file://localhost/tmp/bad%ZZ%2\x07");
-        assert_eq!(
-            events,
-            vec![OscEvent::Pwd("/tmp/bad%ZZ%2".to_string())]
-        );
+        assert_eq!(events, vec![OscEvent::Pwd("/tmp/bad%ZZ%2".to_string())]);
     }
 
     #[test]
@@ -1553,7 +1528,10 @@ mod tests {
             &mut events,
         );
         // OSC 1337 and OSC 133 are stripped from visible output
-        assert_eq!(visible, b"line1\r\n\x1b[32m~/ble\x1b[0m \xF0\x9F\xA6\x80 > ");
+        assert_eq!(
+            visible,
+            b"line1\r\n\x1b[32m~/ble\x1b[0m \xF0\x9F\xA6\x80 > "
+        );
         // Visual width after `\r\n`: "~/ble" (5) + " " (1) + "🦀" (2) + " > " (3) = 11
         assert_eq!(parser.prompt_col(), 11);
         assert_eq!(
@@ -1618,7 +1596,12 @@ mod tests {
 
         // Verify fallback directory priority
         assert_eq!(
-            super::pick_runtime_rc_dir_from(Some("/run/u1000"), Some("/data"), Some("/home/u"), 1000),
+            super::pick_runtime_rc_dir_from(
+                Some("/run/u1000"),
+                Some("/data"),
+                Some("/home/u"),
+                1000
+            ),
             PathBuf::from("/run/u1000/gesh")
         );
         assert_eq!(
@@ -1810,7 +1793,9 @@ mod tests {
         assert!(visible.is_empty());
         assert_eq!(events.len(), 1);
         match &events[0] {
-            OscEvent::ShellPath(p) => assert_eq!(p.len(), super::MAX_OSC_BYTES - "1337;gesh_path=".len()),
+            OscEvent::ShellPath(p) => {
+                assert_eq!(p.len(), super::MAX_OSC_BYTES - "1337;gesh_path=".len())
+            }
             other => panic!("unexpected event: {other:?}"),
         }
     }
@@ -1952,13 +1937,13 @@ mod tests {
             Some(vec![0x7f])
         );
         assert_eq!(
-            bytes(key(KeyCode::Char('\\'), KeyModifiers::CONTROL | KeyModifiers::ALT)),
+            bytes(key(
+                KeyCode::Char('\\'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            )),
             Some(vec![0x1b, 0x1c])
         );
-        assert_eq!(
-            bytes(key(KeyCode::Char('é'), KeyModifiers::CONTROL)),
-            None
-        );
+        assert_eq!(bytes(key(KeyCode::Char('é'), KeyModifiers::CONTROL)), None);
         assert_eq!(
             bytes(key(KeyCode::Char('🦀'), KeyModifiers::NONE)),
             Some("🦀".as_bytes().to_vec())
@@ -2022,8 +2007,7 @@ mod tests {
         assert_eq!(events, vec![OscEvent::Pwd("/tmp/café 100%".to_string())]);
 
         // Authenticated OSC 7 containing ESC (\x1b[2J) inside ST-terminated OSC must NOT forward to visible
-        let with_esc =
-            format!("\x1b]1337;gesh_tok={tok};7;file://host/tmp/bad\x1b[2J\x1b\\");
+        let with_esc = format!("\x1b]1337;gesh_tok={tok};7;file://host/tmp/bad\x1b[2J\x1b\\");
         parser.feed(with_esc.as_bytes(), &mut visible, &mut events);
         assert!(visible.is_empty());
         assert_eq!(events, vec![OscEvent::Pwd("/tmp/bad\x1b[2J".to_string())]);
