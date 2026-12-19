@@ -74,7 +74,7 @@ fn unquote_value(s: &str) -> &str {
     s.trim_matches(|c: char| matches!(c, '"' | '\''))
 }
 
-fn is_env_var_reference(val: &str) -> bool {
+pub fn is_env_var_reference(val: &str) -> bool {
     if let Some(rest) = val.strip_prefix('$') {
         if rest.is_empty() {
             return false;
@@ -133,13 +133,8 @@ fn has_secret_env_assignment(tok: &str) -> bool {
     !val.is_empty() && !is_env_var_reference(val)
 }
 
-fn has_credential_url(tok: &str) -> bool {
-    // Strip optional `KEY=` prefix if an env var holds a credential URL
-    let candidate = match tok.split_once('=') {
-        Some((_, rhs)) if rhs.contains("://") => unquote_value(rhs).trim(),
-        _ => tok.trim(),
-    };
-    let Some((scheme, rest)) = candidate.split_once("://") else {
+pub fn looks_like_credential_url(s: &str) -> bool {
+    let Some((scheme, rest)) = s.split_once("://") else {
         return false;
     };
     if scheme.is_empty()
@@ -162,6 +157,15 @@ fn has_credential_url(tok: &str) -> bool {
     let user = user.trim();
     let pass = pass.trim();
     !user.is_empty() && !pass.is_empty() && !is_env_var_reference(pass)
+}
+
+fn has_credential_url(tok: &str) -> bool {
+    // Strip optional `KEY=` prefix if an env var holds a credential URL
+    let candidate = match tok.split_once('=') {
+        Some((_, rhs)) if rhs.contains("://") => unquote_value(rhs).trim(),
+        _ => tok.trim(),
+    };
+    looks_like_credential_url(candidate)
 }
 
 fn has_user_pass_flag(tok: &str, next_raw: Option<&str>) -> bool {
@@ -207,16 +211,11 @@ fn is_secret_header_token(tok: &str, next_raw: Option<&str>) -> bool {
     false
 }
 
-fn is_jwt_token(tok: &str) -> bool {
-    let candidate = match tok.split_once('=') {
-        Some((_, rhs)) => unquote_value(trim_quotes_and_delims(rhs)),
-        None => unquote_value(tok),
-    }
-    .trim();
-    if !candidate.starts_with("eyJ") {
+pub fn looks_like_jwt(s: &str) -> bool {
+    if !s.starts_with("eyJ") {
         return false;
     }
-    let mut parts = candidate.split('.');
+    let mut parts = s.split('.');
     let (Some(header), Some(payload), Some(sig), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -234,6 +233,15 @@ fn is_jwt_token(tok: &str) -> bool {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
     };
     is_b64url(header) && is_b64url(payload) && is_b64url(sig)
+}
+
+fn is_jwt_token(tok: &str) -> bool {
+    let candidate = match tok.split_once('=') {
+        Some((_, rhs)) => unquote_value(trim_quotes_and_delims(rhs)),
+        None => unquote_value(tok),
+    }
+    .trim();
+    looks_like_jwt(candidate)
 }
 
 fn segment_has_gesh_env_set_secret(tokens: &[&str]) -> bool {

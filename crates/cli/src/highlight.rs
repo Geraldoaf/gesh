@@ -13,10 +13,50 @@ struct PathExistsCache {
 }
 
 const COMMON_COMMANDS: &[&str] = &[
-    "cd", "clear", "ls", "git", "cat", "rg", "grep", "find", "nvim", "vim", "code", "cargo", "go",
-    "node", "npm", "npx", "python3", "docker", "curl", "ssh", "sudo", "mkdir", "rm", "cp", "mv",
-    "touch", "chmod", "chown", "tar", "less", "head", "tail", "echo", "export", "source",
-    "which", "man", "make", "htop", "ps", "kill", "yay", "pacman", "systemctl",
+    "cd",
+    "clear",
+    "ls",
+    "git",
+    "cat",
+    "rg",
+    "grep",
+    "find",
+    "nvim",
+    "vim",
+    "code",
+    "cargo",
+    "go",
+    "node",
+    "npm",
+    "npx",
+    "python3",
+    "docker",
+    "curl",
+    "ssh",
+    "sudo",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "touch",
+    "chmod",
+    "chown",
+    "tar",
+    "less",
+    "head",
+    "tail",
+    "echo",
+    "export",
+    "source",
+    "which",
+    "man",
+    "make",
+    "htop",
+    "ps",
+    "kill",
+    "yay",
+    "pacman",
+    "systemctl",
 ];
 
 /// Syntax highlighter básico para linha de comando Bash:
@@ -38,14 +78,79 @@ pub struct Highlighter {
 }
 
 const BASH_BUILTINS: &[&str] = &[
-    ".", ":", "[", "[[", "alias", "bg", "bind", "break", "builtin", "caller", "case", "cd",
-    "clear", "command", "compgen", "complete", "compopt", "continue", "coproc", "declare", "dirs",
-    "disown", "echo", "enable", "eval", "exec", "exit", "export", "false", "fc", "fg", "for",
-    "function", "getopts", "hash", "help", "history", "if", "jobs", "kill", "let", "local",
-    "logout", "mapfile", "popd", "printf", "pushd", "pwd", "read", "readarray", "readonly",
-    "return", "select", "set", "shift", "shopt", "source", "sudo", "suspend", "test", "time",
-    "times", "trap", "true", "type", "typeset", "ulimit", "umask", "unalias", "unset", "until",
-    "wait", "while",
+    ".",
+    ":",
+    "[",
+    "[[",
+    "alias",
+    "bg",
+    "bind",
+    "break",
+    "builtin",
+    "caller",
+    "case",
+    "cd",
+    "clear",
+    "command",
+    "compgen",
+    "complete",
+    "compopt",
+    "continue",
+    "coproc",
+    "declare",
+    "dirs",
+    "disown",
+    "echo",
+    "enable",
+    "eval",
+    "exec",
+    "exit",
+    "export",
+    "false",
+    "fc",
+    "fg",
+    "for",
+    "function",
+    "getopts",
+    "hash",
+    "help",
+    "history",
+    "if",
+    "jobs",
+    "kill",
+    "let",
+    "local",
+    "logout",
+    "mapfile",
+    "popd",
+    "printf",
+    "pushd",
+    "pwd",
+    "read",
+    "readarray",
+    "readonly",
+    "return",
+    "select",
+    "set",
+    "shift",
+    "shopt",
+    "source",
+    "sudo",
+    "suspend",
+    "test",
+    "time",
+    "times",
+    "trap",
+    "true",
+    "type",
+    "typeset",
+    "ulimit",
+    "umask",
+    "unalias",
+    "unset",
+    "until",
+    "wait",
+    "while",
 ];
 
 impl Highlighter {
@@ -159,7 +264,7 @@ impl Highlighter {
             return true;
         }
         // Atribuição de variável de ambiente antes do comando (ex: FOO=bar cmd)
-        if word.contains('=') && !word.starts_with('=') {
+        if word.contains('=') && !word.starts_with('=') && !word.starts_with('-') {
             return true;
         }
         // Caminho relativo/absoluto (ex: ./script.sh, /usr/bin/ls, ~/bin/foo)
@@ -453,10 +558,8 @@ mod tests {
         fn new(label: &str) -> Self {
             static SEQ: AtomicU64 = AtomicU64::new(0);
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!(
-                "gesh-highlight-{label}-{}-{n}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("gesh-highlight-{label}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
