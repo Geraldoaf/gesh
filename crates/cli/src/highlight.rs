@@ -267,6 +267,14 @@ impl Highlighter {
         self.base_commands.contains(word) || self.path_commands.contains(word)
     }
 
+    /// Itera sobre todos os comandos conhecidos (builtins, aliases/funções e executáveis no `$PATH`).
+    pub fn known_commands_iter(&self) -> impl Iterator<Item = &str> {
+        self.base_commands
+            .iter()
+            .chain(self.path_commands.iter())
+            .map(String::as_str)
+    }
+
     pub fn is_valid_command(&self, word: &str, pwd: &str) -> bool {
         if word.is_empty() {
             return true;

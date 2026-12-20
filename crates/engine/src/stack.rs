@@ -1,6 +1,6 @@
 use crate::dir_tree::DirTree;
+use crate::history_list::HistoryList;
 use crate::interner::CmdId;
-use crate::radix::{CommandStats, RadixTrie};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
@@ -28,10 +28,10 @@ pub enum ProjectStack {
     Git,
 }
 
-/// Maintains per-stack [`RadixTrie`]s and a thread-safe `pwd -> Vec<ProjectStack>` cache.
+/// Maintains per-stack [`HistoryList`]s and a thread-safe `pwd -> Vec<ProjectStack>` cache.
 #[derive(Debug)]
 pub struct StackIndex {
-    tries: HashMap<ProjectStack, RadixTrie>,
+    lists: HashMap<ProjectStack, HistoryList>,
     cache: RwLock<HashMap<String, CachedStacks>>,
     ttl: Duration,
 }
@@ -49,7 +49,7 @@ impl StackIndex {
 
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
         Self {
-            tries: HashMap::new(),
+            lists: HashMap::new(),
             cache: RwLock::new(HashMap::new()),
             ttl,
         }
@@ -90,11 +90,10 @@ impl StackIndex {
         detected
     }
 
-    /// Records a command execution into every stack trie associated with `pwd`.
+    /// Records a command execution into every stack list associated with `pwd`.
     pub fn record(
         &mut self,
         pwd: &str,
-        cmd: &str,
         id: CmdId,
         ts: u64,
         exit_code: i32,
@@ -105,16 +104,16 @@ impl StackIndex {
         }
         let stacks = self.stacks_for_pwd(pwd, home_dir);
         for stack in stacks {
-            self.tries
+            self.lists
                 .entry(stack)
                 .or_default()
-                .insert(cmd, id, ts, exit_code);
+                .record(id, ts, exit_code);
         }
     }
 
-    /// Rebuilds per-stack tries from a loaded [`DirTree`] (e.g. after snapshot load).
+    /// Rebuilds per-stack lists from a loaded [`DirTree`] (e.g. after snapshot load).
     pub fn rebuild_from_tree(&mut self, tree: &DirTree, home_dir: Option<&Path>) {
-        self.tries.clear();
+        self.lists.clear();
         let interner = tree.interner();
         let mut last_pwd = String::new();
         let mut last_stacks: Vec<ProjectStack> = Vec::new();
@@ -130,38 +129,17 @@ impl StackIndex {
             }
             if let Some(id) = interner.lookup(cmd) {
                 for &stack in &last_stacks {
-                    let trie = self.tries.entry(stack).or_default();
-                    merge_trie_stats(trie, cmd, id, stats);
+                    let list = self.lists.entry(stack).or_default();
+                    list.merge_stats(id, stats);
                 }
             }
         });
     }
 
     #[inline]
-    pub fn trie(&self, stack: ProjectStack) -> Option<&RadixTrie> {
-        self.tries.get(&stack)
+    pub fn list(&self, stack: ProjectStack) -> Option<&HistoryList> {
+        self.lists.get(&stack)
     }
-}
-
-fn merge_trie_stats(trie: &mut RadixTrie, cmd: &str, id: CmdId, stats: CommandStats) {
-    if let Some(node) = trie.find_prefix_root(cmd) {
-        if let Some((eid, existing)) = node.entry() {
-            if eid == id {
-                let merged = CommandStats {
-                    count: existing.count.saturating_add(stats.count),
-                    last_used: existing.last_used.max(stats.last_used),
-                    last_exit_code: if stats.last_used >= existing.last_used {
-                        stats.last_exit_code
-                    } else {
-                        existing.last_exit_code
-                    },
-                };
-                trie.insert_stats(cmd, id, merged);
-                return;
-            }
-        }
-    }
-    trie.insert_stats(cmd, id, stats);
 }
 
 fn detect_stacks_uncached(pwd: &str, home_dir: Option<&Path>) -> Vec<ProjectStack> {
@@ -223,10 +201,14 @@ mod tests {
 
         let cmd = "cargo nextest run";
         let id = interner.intern(cmd);
-        idx.record(nested_str, cmd, id, 100, 0, None);
+        idx.record(nested_str, id, 100, 0, None);
 
-        let rust_trie = idx.trie(ProjectStack::Rust).unwrap();
-        assert_eq!(rust_trie.query_prefix_ids("cargo ").len(), 1);
+        let rust_list = idx.list(ProjectStack::Rust).unwrap();
+        let count = rust_list
+            .iter_mru()
+            .filter(|&(eid, _)| interner.get(eid).starts_with("cargo "))
+            .count();
+        assert_eq!(count, 1);
     }
 
     #[test]

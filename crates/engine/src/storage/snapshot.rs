@@ -2,9 +2,9 @@ use super::PreparedSnapshot;
 use crate::dir_tree::DirTree;
 use crate::fs_util::{atomic_write_bytes, ensure_private_dir};
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::history_list::CommandStats;
 use crate::interner::{CmdId, CommandInterner};
 use crate::markov::MarkovTable;
-use crate::radix::CommandStats;
 use std::sync::OnceLock;
 
 pub(super) const SNAPSHOT_MAGIC: &[u8; 4] = b"GESH";
@@ -201,12 +201,12 @@ pub(super) fn serialize_snapshot_v4(
 
     // 5. Grouped dir entries
     buf.extend_from_slice(&dir_group_count.to_le_bytes());
-    tree.for_each_dir_grouped(|pwd, trie| {
+    tree.for_each_dir_grouped(|pwd, list| {
         let dir_id = dir_to_id[pwd];
-        let entry_count = trie.len() as u32;
+        let entry_count = list.len() as u32;
         buf.extend_from_slice(&dir_id.to_le_bytes());
         buf.extend_from_slice(&entry_count.to_le_bytes());
-        trie.for_each_entry(|id, stats| {
+        list.for_each_entry(|id, stats| {
             buf.extend_from_slice(&id.as_u32().to_le_bytes());
             push_stats(&mut buf, stats);
         });

@@ -207,6 +207,10 @@ impl PagerState {
         }
     }
 
+    fn has_descriptions(&self) -> bool {
+        self.candidates.iter().any(|c| c.description.is_some())
+    }
+
     /// Calcula `(num_cols, col_width)` garantindo que a grade caiba em `term_cols`.
     pub fn compute_layout(&self, term_cols: usize) -> (usize, usize) {
         if self.candidates.is_empty() || term_cols == 0 {
@@ -218,6 +222,9 @@ impl PagerState {
             .map(|c| sanitize_display(&c.display).width())
             .max()
             .unwrap_or(0);
+        if self.has_descriptions() {
+            return (1, (max_w + 2).min(term_cols).max(1));
+        }
         let col_width = (max_w + 2).max(4);
         let cols = (term_cols / col_width).max(1).min(self.candidates.len());
         (cols, col_width)
@@ -252,6 +259,7 @@ impl PagerState {
         };
         let end_row = (start_row + self.max_rows).min(total_rows);
 
+        let has_desc = self.has_descriptions();
         for row in start_row..end_row {
             if row > start_row {
                 out.push_str("\r\n");
@@ -261,7 +269,11 @@ impl PagerState {
 
             for idx in row_start..row_end {
                 let cand = &self.candidates[idx];
-                let max_cell_w = if cols == 1 { term_cols } else { col_width };
+                let max_cell_w = if cols == 1 && !has_desc {
+                    term_cols
+                } else {
+                    col_width
+                };
                 let sanitized = sanitize_display(&cand.display);
                 let (text, used_w) = truncate_to_width(&sanitized, max_cell_w);
 
@@ -273,11 +285,30 @@ impl PagerState {
                     out.push_str("\x1b[34m");
                     out.push_str(text);
                     out.push_str("\x1b[0m");
+                } else if cand.is_flag {
+                    out.push_str("\x1b[36m");
+                    out.push_str(text);
+                    out.push_str("\x1b[0m");
                 } else {
                     out.push_str(text);
                 }
 
-                if idx + 1 < row_end {
+                if has_desc {
+                    if let Some(ref desc) = cand.description {
+                        let remaining = term_cols.saturating_sub(col_width);
+                        if remaining > 0 {
+                            let pad = col_width.saturating_sub(used_w);
+                            for _ in 0..pad {
+                                out.push(' ');
+                            }
+                            let clean_desc = sanitize_display(desc);
+                            let (desc_text, _) = truncate_to_width(&clean_desc, remaining);
+                            out.push_str("\x1b[2;90m");
+                            out.push_str(desc_text);
+                            out.push_str("\x1b[0m");
+                        }
+                    }
+                } else if idx + 1 < row_end {
                     let pad = col_width.saturating_sub(used_w);
                     for _ in 0..pad {
                         out.push(' ');
@@ -340,6 +371,8 @@ mod tests {
                 replacement: format!("prefix/{name}"),
                 is_dir,
                 is_command: false,
+                is_flag: false,
+                description: None,
             })
             .collect()
     }
@@ -484,12 +517,16 @@ mod tests {
                     replacement: evil_name.to_string(),
                     is_dir: false,
                     is_command: false,
+                    is_flag: false,
+                    description: None,
                 },
                 PathCandidate {
                     display: "normal.txt".to_string(),
                     replacement: "normal.txt".to_string(),
                     is_dir: false,
                     is_command: false,
+                    is_flag: false,
+                    description: None,
                 },
             ],
             0,

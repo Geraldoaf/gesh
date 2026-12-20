@@ -17,14 +17,14 @@ A ideia é trazer para o Bash recursos do dia a dia inspirados no **Fish** e no 
 - **Inspirações no Fish:** sugestões inline enquanto você digita (*ghost text*), syntax highlighting em tempo real, menu de completion em colunas abaixo do prompt (pager), abreviações expansíveis, navegação de pastas da sessão (`Alt+←`/`Alt+→`, estilo `prevd`/`nextd`) e gerenciamento persistente do `$PATH` com `gesh_add_path` (`add_path`, inspirado no `fish_add_path`).
 - **Inspirações no Zsh:** completion multi-segmento de caminhos (`cd d/p/g<Tab>` -> `cd Documentos/Projetos/gesh/`), busca *smart-case* (ignora maiúsculas quando tudo está em minúsculo), `auto_cd` e `suffix_aliases`.
 
-### Como funcionam as árvores
+### Como funciona o histórico
 
-Em vez de guardar o histórico em uma única lista linear, o `gesh` organiza os comandos em **duas árvores**:
+Em vez de guardar o histórico em uma única lista linear sem contexto, o `gesh` combina uma **árvore de diretórios** com **listas ordenadas por prioridade (MRU)**:
 
 1. **Árvore de diretórios (`DirTree`):** espelha a hierarquia das pastas visitadas (`$PWD`), com acesso direto em `O(1)` ao nó do diretório atual e relação de parentesco com diretórios pai e irmãos.
-2. **Árvore de prefixos por diretório (`RadixTrie`):** cada pasta na `DirTree` tem sua própria `RadixTrie` (árvore de prefixos comprimida) guardando os comandos executados ali, junto com contagem de uso, data da última execução e código de saída.
+2. **Lista de comandos por diretório (`HistoryList`):** cada pasta na `DirTree` (e o índice global) mantém uma lista contígua de IDs internados (`CommandInterner`) ordenada do comando mais recente para o mais antigo (como no Fish e no Zsh), junto com contagem de uso, data da última execução e código de saída.
 
-Com isso, a busca por prefixo durante a digitação consulta direto a árvore da pasta atual (`strict_dir = true` por padrão) e combina o resultado com transições de Markov (qual comando costuma vir logo depois do anterior naquela pasta). Comandos de um projeto não aparecem por engano em outro, enquanto o histórico global continua acessível pelo `Ctrl+R`.
+Com isso, a busca durante a digitação percorre a lista da pasta atual (`strict_dir = true` por padrão), ranqueia por *frecency* (frequência + recência + código de saída) e combina o resultado com transições de Markov (qual comando costuma vir logo depois do anterior naquela pasta). Comandos de um projeto não aparecem por engano em outro, enquanto o histórico global continua acessível pelo `Ctrl+R`.
 
 ## Como compilar
 
@@ -164,7 +164,7 @@ strict_dir = true
 
 ## Roadmap
 
-- [x] Motor de sugestões em duas árvores (`DirTree` + `RadixTrie`) com Markov, *frecency* e fallback *fuzzy*
+- [x] Motor de sugestões (`DirTree` + `HistoryList` MRU) com Markov, *frecency* e fallback *fuzzy*
 - [x] Completion multi-segmento, menu em colunas (pager), busca `Ctrl+R` e syntax highlighting
 - [x] Persistência em WAL + snapshot binário, `gesh forget`, `gesh gc` e filtro de segredos
 - [x] Comandos `gesh_add_path` e `gesh_env` integrados à sessão

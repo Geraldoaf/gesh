@@ -79,11 +79,27 @@ impl LineEditor {
                                 ghost_suffix: GhostSuffix::FromReplacement(prefix_len),
                                 replacement: cmd,
                                 is_command: true,
+                                is_flag: false,
                             }
                         }));
                         return;
                     }
                 }
+            }
+            if let Some((token_start, flags)) =
+                self.flag_completions
+                    .complete_flags(&self.buffer, self.cursor, max)
+            {
+                let prefix_len = self.cursor.saturating_sub(token_start);
+                self.inline_candidates
+                    .extend(flags.into_iter().map(|spec| InlineCandidate {
+                        token_start,
+                        ghost_suffix: GhostSuffix::FromReplacement(prefix_len),
+                        replacement: spec.flag,
+                        is_command: false,
+                        is_flag: true,
+                    }));
+                return;
             }
             self.inline_candidates.extend(
                 suggest_inline_paths_with_home(
@@ -99,6 +115,7 @@ impl LineEditor {
                     replacement: c.replacement,
                     ghost_suffix: GhostSuffix::Owned(c.ghost_suffix),
                     is_command: false,
+                    is_flag: false,
                 }),
             );
         }
@@ -172,6 +189,7 @@ impl LineEditor {
         let mut badge_count: Option<(usize, usize)> = None;
         let ghost_suffix: Option<&str> = if show_ghost
             && self.cursor == self.buffer.len()
+            && !self.correction_prompt.is_active()
             && !self.pager.is_active()
             && !self.search_ui.is_active()
         {
@@ -241,9 +259,14 @@ impl LineEditor {
         let (cur_row, cur_col) =
             normalize_cursor_target(before_row, before_col, has_after_cursor, self.term_cols);
 
-        // Renderiza overlay ativo (SearchUi ou PagerState) abaixo da linha de comando
+        // Renderiza overlay ativo (CorrectionPrompt, SearchUi ou PagerState) abaixo da linha de comando
         let mut overlay_rows = 0usize;
-        if self.search_ui.is_active() {
+        if self.correction_prompt.is_active() {
+            self.render_buf.push_str("\r\n");
+            self.correction_prompt
+                .render_into(&mut self.render_buf, self.term_cols);
+            overlay_rows = self.correction_prompt.rendered_row_count();
+        } else if self.search_ui.is_active() {
             self.render_buf.push_str("\r\n");
             self.search_ui
                 .render_into(&mut self.render_buf, self.term_cols);

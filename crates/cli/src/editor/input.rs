@@ -5,6 +5,7 @@ use super::text::{
 };
 use super::{EditorAction, LineEditor, TabAcceptSnapshot, DOUBLE_TAB_WINDOW};
 use crate::completion::complete_path_detailed_with_home;
+use crate::correct::{suggest_correction, CorrectionAction};
 use crate::pager::PagerAction;
 use crate::search_ui::SearchAction;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -18,6 +19,7 @@ impl LineEditor {
     pub fn handle_paste(&mut self, text: &str, engine: &Engine, pwd: &str) {
         self.pager.cancel();
         self.search_ui.cancel();
+        self.correction_prompt.cancel();
         self.exit_history_nav();
         self.exit_token_search();
         self.last_tab_accept = None;
@@ -46,6 +48,17 @@ impl LineEditor {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
+        if let KeyCode::Char(c) = key.code {
+            if crate::pty::keys::is_altgr_char(c, ctrl, alt) {
+                self.exit_token_search();
+                self.buffer.insert(self.cursor, c);
+                self.cursor += c.len_utf8();
+                self.exit_history_nav();
+                self.refresh_suggestions(engine, pwd);
+                return EditorAction::Continue;
+            }
+        }
+
         if ctrl {
             if let Some(action) = self.handle_ctrl_key(key.code, engine, pwd) {
                 return action;
@@ -61,10 +74,17 @@ impl LineEditor {
             }
             KeyCode::Enter => {
                 self.try_expand_abbreviation(engine, false);
-                let line =
-                    sanitize_buffer_view(&self.apply_submit_rewrites(engine, pwd), usize::MAX)
-                        .0
-                        .into_owned();
+                let rewritten = self.apply_submit_rewrites(engine, pwd);
+                let was_rewritten = rewritten != self.buffer;
+                let line = sanitize_buffer_view(&rewritten, usize::MAX).0.into_owned();
+                if engine.config().correct_commands && !was_rewritten {
+                    if let Some(correction) =
+                        suggest_correction(&line, pwd, &self.highlighter, engine)
+                    {
+                        self.correction_prompt.open(correction);
+                        return EditorAction::Continue;
+                    }
+                }
                 self.reset();
                 return EditorAction::Submit(line);
             }
@@ -162,6 +182,26 @@ impl LineEditor {
         engine: &Engine,
         pwd: &str,
     ) -> Option<EditorAction> {
+        if self.correction_prompt.is_active() {
+            match self.correction_prompt.handle_key(key) {
+                CorrectionAction::Accept(cmd) | CorrectionAction::RunOriginal(cmd) => {
+                    self.reset();
+                    return Some(EditorAction::Submit(cmd));
+                }
+                CorrectionAction::Edit(cmd) => {
+                    self.buffer = cmd;
+                    self.cursor = self.buffer.len();
+                    self.exit_history_nav();
+                    self.exit_token_search();
+                    self.refresh_suggestions(engine, pwd);
+                    return Some(EditorAction::Continue);
+                }
+                CorrectionAction::Cancel | CorrectionAction::Continue => {
+                    return Some(EditorAction::Continue);
+                }
+            }
+        }
+
         if self.search_ui.is_active() {
             match self.search_ui.handle_key(key, engine, pwd) {
                 SearchAction::Continue | SearchAction::Cancel => {
@@ -180,14 +220,16 @@ impl LineEditor {
 
         if self.pager.is_active() {
             let (start, end) = self.pager.token_range();
-            let (is_dir, is_cmd) = self
+            let (is_dir, is_cmd, is_flag) = self
                 .pager
                 .selected_candidate()
-                .map_or((false, false), |c| (c.is_dir, c.is_command));
+                .map_or((false, false, false), |c| {
+                    (c.is_dir, c.is_command, c.is_flag)
+                });
             match self.pager.handle_key(key, self.term_cols) {
                 PagerAction::Continue | PagerAction::Cancel => return Some(EditorAction::Continue),
                 PagerAction::Accept(mut rep) => {
-                    if !is_cmd {
+                    if !is_cmd && !is_flag {
                         rep = quote_completed_path(&rep);
                     }
                     if !is_dir {
@@ -367,10 +409,12 @@ impl LineEditor {
 
     fn open_pager_menu(&mut self, pwd: &str) {
         self.exit_token_search();
+        let buffer = self.buffer.clone();
+        let cursor = self.cursor;
         if let Some((candidates, token_start)) =
-            self.gather_pager_candidates(&self.buffer, self.cursor, pwd, false)
+            self.gather_pager_candidates(&buffer, cursor, pwd, false)
         {
-            self.pager.open(candidates, token_start, self.cursor);
+            self.pager.open(candidates, token_start, cursor);
         }
     }
 
@@ -391,7 +435,7 @@ impl LineEditor {
                         let end = snap.prev_cursor.min(preview.len());
                         let start = token_start.min(end);
                         let cand = &candidates[0];
-                        let preview_rep = if cand.is_command {
+                        let preview_rep = if cand.is_command || cand.is_flag {
                             cand.replacement.clone()
                         } else {
                             quote_completed_path(&cand.replacement)
@@ -422,7 +466,7 @@ impl LineEditor {
             && self
                 .inline_candidates
                 .get(self.inline_idx)
-                .is_some_and(|c| c.is_command || self.inline_cycled);
+                .is_some_and(|c| c.is_command || c.is_flag || self.inline_cycled);
 
         if has_tree_prefix || accept_inline {
             let prev_buffer = self.buffer.clone();
@@ -441,6 +485,31 @@ impl LineEditor {
                     accepted_buffer: self.buffer.clone(),
                     was_command,
                 });
+            }
+        } else if let Some((token_start, flags)) =
+            self.flag_completions
+                .complete_flags(&self.buffer, self.cursor, 64)
+        {
+            if flags.len() == 1 {
+                let mut rep = flags[0].flag.clone();
+                rep.push(' ');
+                self.buffer.replace_range(token_start..self.cursor, &rep);
+                self.cursor = token_start + rep.len();
+                self.exit_history_nav();
+                self.refresh_suggestions(engine, pwd);
+            } else {
+                let cands = flags
+                    .into_iter()
+                    .map(|f| crate::completion::PathCandidate {
+                        display: f.flag.clone(),
+                        replacement: f.flag,
+                        is_dir: false,
+                        is_command: false,
+                        is_flag: true,
+                        description: f.description,
+                    })
+                    .collect();
+                self.pager.open(cands, token_start, self.cursor);
             }
         } else if let Some(res) = complete_path_detailed_with_home(
             &self.buffer,

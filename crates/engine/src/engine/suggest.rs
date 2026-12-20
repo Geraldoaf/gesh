@@ -1,12 +1,11 @@
 use super::{unix_now, Engine, Suggestion, SuggestionSource};
 use crate::dir_tree::{DirContext, DirTree};
 use crate::fuzzy::FuzzyIndex;
-use crate::fxhash::FxHashSet;
+use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::history_list::{CommandStats, HistoryList};
 use crate::interner::CmdId;
-use crate::radix::{CommandStats, RadixNode, RadixTrie};
-use crate::score::{compute_score, compute_upper_bound, path_validity_factor};
+use crate::score::{compute_score, path_validity_factor};
 use crate::stack::{self, StackIndex};
-use std::collections::BinaryHeap;
 use std::path::Path;
 use std::sync::RwLockReadGuard;
 
@@ -23,82 +22,24 @@ pub(super) fn source_rank(source: SuggestionSource) -> u8 {
 }
 
 #[derive(Clone, Copy)]
-enum HeapKind<'a> {
-    Subtree(&'a RadixNode),
-    Terminal {
-        id: CmdId,
-        stats: CommandStats,
-        cmd: &'a str,
-        validated: bool,
-    },
-}
-
-#[derive(Clone, Copy)]
-struct HeapEntry<'a> {
+struct Candidate<'a> {
     score: f64,
-    last_used: u64,
-    count: u32,
-    context_weight: f64,
+    stats: CommandStats,
+    cmd: &'a str,
     source: SuggestionSource,
-    kind: HeapKind<'a>,
 }
 
-impl PartialEq for HeapEntry<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-
-impl Eq for HeapEntry<'_> {}
-
-impl PartialOrd for HeapEntry<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapEntry<'_> {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score
-            .total_cmp(&other.score)
-            .then_with(|| self.last_used.cmp(&other.last_used))
-            .then_with(|| self.count.cmp(&other.count))
-            .then_with(|| {
-                // Subtrees expand before Terminal entries on exact ties so all tied
-                // commands enter the heap before the first tied Terminal is popped.
-                let self_is_subtree = matches!(self.kind, HeapKind::Subtree(_));
-                let other_is_subtree = matches!(other.kind, HeapKind::Subtree(_));
-                self_is_subtree.cmp(&other_is_subtree)
-            })
-            .then_with(|| match (&self.kind, &other.kind) {
-                (HeapKind::Terminal { cmd: a, .. }, HeapKind::Terminal { cmd: b, .. }) => b.cmp(a),
-                _ => std::cmp::Ordering::Equal,
-            })
-            .then_with(|| source_rank(self.source).cmp(&source_rank(other.source)))
-            .then_with(|| match (&self.kind, &other.kind) {
-                (
-                    HeapKind::Terminal { validated: a, .. },
-                    HeapKind::Terminal { validated: b, .. },
-                ) => a.cmp(b),
-                (HeapKind::Subtree(a), HeapKind::Subtree(b)) => {
-                    // Content tie-break (edge, entry CmdId, child count, first child edge):
-                    // pointer addresses vary across runs (ASLR) and are not stable.
-                    b.edge()
-                        .cmp(a.edge())
-                        .then_with(|| {
-                            let a_id = a.entry().map(|(id, _)| id.as_u32());
-                            let b_id = b.entry().map(|(id, _)| id.as_u32());
-                            b_id.cmp(&a_id)
-                        })
-                        .then_with(|| a.children().len().cmp(&b.children().len()))
-                        .then_with(|| {
-                            let a_first = a.children().first().map(|c| c.edge());
-                            let b_first = b.children().first().map(|c| c.edge());
-                            b_first.cmp(&a_first)
-                        })
-                }
-                _ => std::cmp::Ordering::Equal,
-            })
+impl Candidate<'_> {
+    /// Comparação decrescente: retorna `Ordering::Less` quando `self` tem prioridade maior.
+    #[inline]
+    fn cmp_desc(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .score
+            .total_cmp(&self.score)
+            .then_with(|| other.stats.last_used.cmp(&self.stats.last_used))
+            .then_with(|| other.stats.count.cmp(&self.stats.count))
+            .then_with(|| self.cmd.cmp(other.cmd))
+            .then_with(|| source_rank(other.source).cmp(&source_rank(self.source)))
     }
 }
 
@@ -215,16 +156,17 @@ impl Engine {
         let pwd = crate::dir_tree::canonical_pwd(pwd, &mut pwd_buf);
         let interner = self.tree.interner();
         let ctx = self.tree.resolve_context(pwd);
-        let mut heap: BinaryHeap<HeapEntry<'_>> = BinaryHeap::new();
+
+        let mut best: FxHashMap<CmdId, Candidate<'_>> = FxHashMap::default();
 
         if let Some(exact) = ctx.exact() {
-            self.push_prefix_root(
-                &mut heap,
+            self.collect_list(
                 exact,
                 prefix,
                 self.config.weight_exact_dir,
                 SuggestionSource::ExactDir,
                 now_secs,
+                &mut best,
             );
         }
 
@@ -237,37 +179,37 @@ impl Engine {
 
         let active_stacks = if let Some(ref guard) = stack_guard {
             if let Some(parent) = ctx.parent() {
-                self.push_prefix_root(
-                    &mut heap,
+                self.collect_list(
                     parent,
                     prefix,
                     self.config.weight_nearby_dir,
                     SuggestionSource::NearbyDir,
                     now_secs,
+                    &mut best,
                 );
             }
             ctx.for_each_sibling(|sibling| {
-                self.push_prefix_root(
-                    &mut heap,
+                self.collect_list(
                     sibling,
                     prefix,
                     self.config.weight_nearby_dir,
                     SuggestionSource::NearbyDir,
                     now_secs,
+                    &mut best,
                 );
             });
 
             if let Some(stack_idx) = guard.as_ref() {
                 let stacks = stack_idx.stacks_for_pwd(pwd, self.home_dir.as_deref());
                 for &st in &stacks {
-                    if let Some(trie) = stack_idx.trie(st) {
-                        self.push_prefix_root(
-                            &mut heap,
-                            trie,
+                    if let Some(list) = stack_idx.list(st) {
+                        self.collect_list(
+                            list,
                             prefix,
                             self.config.weight_stack,
                             SuggestionSource::Stack,
                             now_secs,
+                            &mut best,
                         );
                     }
                 }
@@ -287,7 +229,7 @@ impl Engine {
                     prefix,
                     interner,
                     |next_id, stats, cmd, is_dir| {
-                        let (weight, score, out_stats) = if is_dir {
+                        let (score, out_stats) = if is_dir {
                             let markov_bonus = compute_score(
                                 &stats,
                                 self.config.weight_markov,
@@ -296,7 +238,7 @@ impl Engine {
                             );
                             let exact_stats = ctx
                                 .exact()
-                                .and_then(|t| DirTree::find_trie_stats(t, cmd, next_id));
+                                .and_then(|l| DirTree::find_list_stats(l, next_id));
                             let base_exact = exact_stats.map_or(0.0, |st| {
                                 compute_score(
                                     &st,
@@ -305,143 +247,73 @@ impl Engine {
                                     &self.config,
                                 )
                             });
-                            (
-                                self.config.weight_exact_dir + self.config.weight_markov,
-                                base_exact + markov_bonus,
-                                exact_stats.unwrap_or(stats),
-                            )
+                            (base_exact + markov_bonus, exact_stats.unwrap_or(stats))
                         } else if self.config.strict_dir {
                             return;
                         } else {
                             let weight = self.config.weight_markov * 0.5;
-                            (
-                                weight,
-                                compute_score(&stats, weight, now_secs, &self.config),
-                                stats,
-                            )
+                            (compute_score(&stats, weight, now_secs, &self.config), stats)
                         };
-                        heap.push(HeapEntry {
-                            score,
-                            last_used: out_stats.last_used,
-                            count: out_stats.count,
-                            context_weight: weight,
-                            source: SuggestionSource::Markov,
-                            kind: HeapKind::Terminal {
-                                id: next_id,
+                        insert_best(
+                            &mut best,
+                            next_id,
+                            Candidate {
+                                score,
                                 stats: out_stats,
                                 cmd,
-                                validated: false,
+                                source: SuggestionSource::Markov,
                             },
-                        });
+                        );
                     },
                 );
             }
         }
 
         if !self.config.strict_dir {
-            self.push_prefix_root(
-                &mut heap,
-                self.tree.global_trie(),
+            self.collect_list(
+                self.tree.global_list(),
                 prefix,
                 self.config.weight_global,
                 SuggestionSource::Global,
                 now_secs,
+                &mut best,
             );
         }
 
         let mut seen: FxHashSet<CmdId> =
             FxHashSet::with_capacity_and_hasher(max_results.saturating_mul(2), Default::default());
+        let mut ranked: Vec<(CmdId, Candidate<'_>, bool)> = best
+            .into_iter()
+            .map(|(id, cand)| (id, cand, false))
+            .collect();
+        ranked.sort_by(|a, b| a.1.cmp_desc(&b.1));
+
         let mut results: Vec<Suggestion> = Vec::with_capacity(max_results);
-
-        while let Some(mut item) = heap.pop() {
-            match item.kind {
-                HeapKind::Subtree(node) => {
-                    if let Some((id, stats)) = node.entry() {
-                        if !seen.contains(&id) {
-                            let cmd = interner.get(id);
-                            if cmd != prefix {
-                                let score = compute_score(
-                                    &stats,
-                                    item.context_weight,
-                                    now_secs,
-                                    &self.config,
-                                );
-                                heap.push(HeapEntry {
-                                    score,
-                                    last_used: stats.last_used,
-                                    count: stats.count,
-                                    context_weight: item.context_weight,
-                                    source: item.source,
-                                    kind: HeapKind::Terminal {
-                                        id,
-                                        stats,
-                                        cmd,
-                                        validated: false,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    for child in node.children() {
-                        let ub = compute_upper_bound(
-                            child.subtree_max_count(),
-                            child.subtree_max_last_used(),
-                            item.context_weight,
-                            now_secs,
-                            &self.config,
-                        );
-                        heap.push(HeapEntry {
-                            score: ub,
-                            last_used: child.subtree_max_last_used(),
-                            count: child.subtree_max_count(),
-                            context_weight: item.context_weight,
-                            source: item.source,
-                            kind: HeapKind::Subtree(child),
-                        });
-                    }
-                }
-                HeapKind::Terminal {
-                    id,
-                    stats,
-                    cmd,
-                    validated,
-                } => {
-                    if seen.contains(&id) {
-                        continue;
-                    }
-                    if self.config.validate_cd_paths && !validated {
-                        let factor = validate_path(cmd, pwd, self.home_dir.as_deref());
-                        if factor <= 0.0 {
-                            seen.insert(id);
-                            continue;
-                        }
-                        if factor < 1.0 {
-                            // Re-push discounted candidate so exact heap ordering and early stop hold.
-                            item.score *= factor;
-                            item.kind = HeapKind::Terminal {
-                                id,
-                                stats,
-                                cmd,
-                                validated: true,
-                            };
-                            heap.push(item);
-                            continue;
-                        }
-                    }
-
+        while results.len() < max_results && !ranked.is_empty() {
+            let (id, mut cand, validated) = ranked.remove(0);
+            if self.config.validate_cd_paths && !validated {
+                let factor = validate_path(cand.cmd, pwd, self.home_dir.as_deref());
+                if factor <= 0.0 {
                     seen.insert(id);
-                    results.push(Suggestion {
-                        command: cmd.to_string(),
-                        score: item.score,
-                        count: stats.count,
-                        last_used: stats.last_used,
-                        source: item.source,
+                    continue;
+                }
+                if factor < 1.0 {
+                    cand.score *= factor;
+                    let pos = ranked.partition_point(|(_, c, _)| {
+                        c.cmp_desc(&cand) != std::cmp::Ordering::Greater
                     });
-                    if results.len() == max_results {
-                        break;
-                    }
+                    ranked.insert(pos, (id, cand, true));
+                    continue;
                 }
             }
+            seen.insert(id);
+            results.push(Suggestion {
+                command: cand.cmd.to_string(),
+                score: cand.score,
+                count: cand.stats.count,
+                last_used: cand.stats.last_used,
+                source: cand.source,
+            });
         }
 
         if results.len() < max_results && self.config.fuzzy_fallback {
@@ -461,6 +333,35 @@ impl Engine {
         }
 
         results
+    }
+
+    fn collect_list<'a>(
+        &'a self,
+        list: &'a HistoryList,
+        prefix: &str,
+        weight: f64,
+        source: SuggestionSource,
+        now_secs: u64,
+        best: &mut FxHashMap<CmdId, Candidate<'a>>,
+    ) {
+        let interner = self.tree.interner();
+        for (id, stats) in list.iter_mru() {
+            let cmd = interner.get(id);
+            if cmd == prefix || !cmd.starts_with(prefix) {
+                continue;
+            }
+            let score = compute_score(&stats, weight, now_secs, &self.config);
+            insert_best(
+                best,
+                id,
+                Candidate {
+                    score,
+                    stats,
+                    cmd,
+                    source,
+                },
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -488,12 +389,12 @@ impl Engine {
             return;
         }
 
-        let exact_trie = ctx.exact();
+        let exact_list = ctx.exact();
         let mut ranked: Vec<Suggestion> = Vec::with_capacity(raw_matches.len());
         for (id, cmd, match_bonus) in raw_matches {
             if self.config.strict_dir
-                && exact_trie
-                    .and_then(|exact| DirTree::find_trie_stats(exact, cmd, id))
+                && exact_list
+                    .and_then(|exact| DirTree::find_list_stats(exact, id))
                     .is_none()
             {
                 continue;
@@ -508,7 +409,7 @@ impl Engine {
             }
 
             let Some((base_score, best_stats)) =
-                self.best_context_score(id, cmd, ctx, stack_idx, active_stacks, now_secs)
+                self.best_context_score(id, ctx, stack_idx, active_stacks, now_secs)
             else {
                 continue;
             };
@@ -542,7 +443,6 @@ impl Engine {
     fn best_context_score(
         &self,
         id: CmdId,
-        cmd: &str,
         ctx: &DirContext<'_>,
         stack_idx: Option<&StackIndex>,
         active_stacks: &[stack::ProjectStack],
@@ -557,7 +457,7 @@ impl Engine {
         };
 
         if let Some(exact) = ctx.exact() {
-            if let Some(st) = DirTree::find_trie_stats(exact, cmd, id) {
+            if let Some(st) = DirTree::find_list_stats(exact, id) {
                 consider(st, self.config.weight_exact_dir);
             }
         }
@@ -565,58 +465,38 @@ impl Engine {
             return best;
         }
         if let Some(parent) = ctx.parent() {
-            if let Some(st) = DirTree::find_trie_stats(parent, cmd, id) {
+            if let Some(st) = DirTree::find_list_stats(parent, id) {
                 consider(st, self.config.weight_nearby_dir);
             }
         }
         ctx.for_each_sibling(|sibling| {
-            if let Some(st) = DirTree::find_trie_stats(sibling, cmd, id) {
+            if let Some(st) = DirTree::find_list_stats(sibling, id) {
                 consider(st, self.config.weight_nearby_dir);
             }
         });
         if let Some(s_idx) = stack_idx {
             for &stack_kind in active_stacks {
-                if let Some(trie) = s_idx.trie(stack_kind) {
-                    if let Some(st) = DirTree::find_trie_stats(trie, cmd, id) {
+                if let Some(list) = s_idx.list(stack_kind) {
+                    if let Some(st) = DirTree::find_list_stats(list, id) {
                         consider(st, self.config.weight_stack);
                     }
                 }
             }
         }
-        if let Some(st) = DirTree::find_trie_stats(self.tree.global_trie(), cmd, id) {
+        if let Some(st) = DirTree::find_list_stats(self.tree.global_list(), id) {
             consider(st, self.config.weight_global);
         }
         best
     }
+}
 
-    fn push_prefix_root<'a>(
-        &self,
-        heap: &mut BinaryHeap<HeapEntry<'a>>,
-        trie: &'a RadixTrie,
-        prefix: &str,
-        weight: f64,
-        source: SuggestionSource,
-        now_secs: u64,
-    ) {
-        if let Some(root) = trie.find_prefix_root(prefix) {
-            if root.entry().is_none() && root.children().is_empty() {
-                return;
+#[inline]
+fn insert_best<'a>(best: &mut FxHashMap<CmdId, Candidate<'a>>, id: CmdId, cand: Candidate<'a>) {
+    best.entry(id)
+        .and_modify(|existing| {
+            if cand.cmp_desc(existing) == std::cmp::Ordering::Less {
+                *existing = cand;
             }
-            let ub = compute_upper_bound(
-                root.subtree_max_count(),
-                root.subtree_max_last_used(),
-                weight,
-                now_secs,
-                &self.config,
-            );
-            heap.push(HeapEntry {
-                score: ub,
-                last_used: root.subtree_max_last_used(),
-                count: root.subtree_max_count(),
-                context_weight: weight,
-                source,
-                kind: HeapKind::Subtree(root),
-            });
-        }
-    }
+        })
+        .or_insert(cand);
 }

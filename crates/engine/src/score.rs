@@ -1,5 +1,5 @@
 use crate::config::EngineConfig;
-use crate::radix::CommandStats;
+use crate::history_list::CommandStats;
 use std::path::{Path, PathBuf};
 
 /// Calcula o score de frecency (frequência + recência) para um comando em um contexto.
@@ -20,25 +20,6 @@ pub fn compute_score(
     };
 
     context_weight * exit_weight * (stats.count as f64) * decay
-}
-
-/// Calcula um limite superior admissível para o score de qualquer nó na subárvore.
-///
-/// Usa `config.error_penalty.max(1.0)` para permanecer estritamente admissível mesmo quando
-/// `error_penalty > 1.0`, e `saturating_sub` para preservar monotonicidade sob clock skew.
-pub fn compute_upper_bound(
-    max_count: u32,
-    max_last_used: u64,
-    context_weight: f64,
-    now_secs: u64,
-    config: &EngineConfig,
-) -> f64 {
-    let elapsed = now_secs.saturating_sub(max_last_used) as f64;
-    let half_life = config.half_life_secs.max(1.0);
-    let decay = 1.0 / (1.0 + elapsed / half_life);
-    let max_exit_weight = config.error_penalty.max(1.0);
-
-    context_weight * max_exit_weight * (max_count as f64) * decay
 }
 
 /// Valida se um comando `cd <alvo>` aponta para um diretório existente a partir de `pwd`.
@@ -266,31 +247,6 @@ mod tests {
         assert_eq!(path_validity_factor("nvim brand_new.rs", pwd, None), 1.0);
         assert_eq!(path_validity_factor("touch new_file.txt", pwd, None), 1.0);
         assert_eq!(path_validity_factor("mkdir new_dir", pwd, None), 1.0);
-    }
-
-    #[test]
-    fn upper_bound_is_admissible_with_high_error_penalty_and_clock_skew() {
-        let cfg = EngineConfig {
-            error_penalty: 2.5,
-            ..Default::default()
-        };
-        let now = 1_700_000_000;
-
-        for (count, last_used, exit) in [
-            (1, now - 10_000, 0),
-            (10, now - 100, 1),
-            (5, now + 5_000, 1), // clock skew into the future
-        ] {
-            let stats = CommandStats {
-                count,
-                last_used,
-                last_exit_code: exit,
-            };
-            let s = compute_score(&stats, cfg.weight_exact_dir, now, &cfg);
-            let ub =
-                compute_upper_bound(count + 2, last_used + 100, cfg.weight_exact_dir, now, &cfg);
-            assert!(ub >= s, "upper bound {ub} must be >= score {s}");
-        }
     }
 
     #[test]

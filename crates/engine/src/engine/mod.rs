@@ -74,7 +74,7 @@ pub struct Suggestion {
     pub source: SuggestionSource,
 }
 
-/// Motor principal de sugestões em árvore (DirTree + RadixTrie + Stack + Markov + Fuzzy + Frecency).
+/// Motor principal de sugestões (DirTree + HistoryList MRU + Stack + Markov + Fuzzy + Frecency).
 pub struct Engine {
     tree: DirTree,
     markov: MarkovTable,

@@ -3,7 +3,9 @@
 mod cli_args;
 mod cli_io;
 mod completion;
+mod correct;
 mod editor;
+mod flag_completion;
 mod format;
 mod highlight;
 mod pager;

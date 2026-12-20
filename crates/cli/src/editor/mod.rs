@@ -5,6 +5,8 @@ mod render;
 mod tests;
 mod text;
 
+use crate::correct::CorrectionPrompt;
+use crate::flag_completion::FlagCompletionStore;
 use crate::highlight::Highlighter;
 use crate::pager::PagerState;
 use crate::search_ui::SearchUi;
@@ -49,6 +51,7 @@ pub(super) struct InlineCandidate {
     pub(super) replacement: String,
     ghost_suffix: GhostSuffix,
     pub(super) is_command: bool,
+    pub(super) is_flag: bool,
 }
 
 impl InlineCandidate {
@@ -81,8 +84,10 @@ pub struct LineEditor {
     pub(super) token_range: (usize, usize),
     pub(super) token_saved: String,
     pub(super) highlighter: Highlighter,
+    pub(super) flag_completions: FlagCompletionStore,
     pub(super) pager: PagerState,
     pub(super) search_ui: SearchUi,
+    pub(super) correction_prompt: CorrectionPrompt,
     pub(super) term_cols: usize,
     pub(super) term_rows: usize,
     pub(super) prompt_wrap_col: usize,
@@ -123,8 +128,10 @@ impl LineEditor {
             token_range: (0, 0),
             token_saved: String::new(),
             highlighter: Highlighter::new(),
+            flag_completions: FlagCompletionStore::new(),
             pager: PagerState::new(),
             search_ui: SearchUi::new(),
+            correction_prompt: CorrectionPrompt::new(),
             term_cols: 120,
             term_rows: 40,
             prompt_wrap_col: 0,
@@ -193,5 +200,6 @@ impl LineEditor {
         self.exit_token_search();
         self.pager.cancel();
         self.search_ui.cancel();
+        self.correction_prompt.cancel();
     }
 }

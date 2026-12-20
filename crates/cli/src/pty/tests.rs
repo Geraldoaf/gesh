@@ -496,6 +496,35 @@ fn generate_osc_token_and_temp_rcfile_with_token() {
 }
 
 #[test]
+fn encode_key_for_pty_handles_altgr_chars_without_esc_prefix() {
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    let bytes = |k| encode_key_for_pty(k).map(|(b, l)| b[..l].to_vec());
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+    assert_eq!(bytes(key(KeyCode::Char('/'), altgr)), Some(b"/".to_vec()));
+    assert_eq!(bytes(key(KeyCode::Char('?'), altgr)), Some(b"?".to_vec()));
+    assert_eq!(bytes(key(KeyCode::Char('@'), altgr)), Some(b"@".to_vec()));
+    assert_eq!(
+        bytes(key(KeyCode::Char('°'), altgr)),
+        Some("°".as_bytes().to_vec())
+    );
+    assert_eq!(
+        bytes(key(KeyCode::Char('°'), KeyModifiers::ALT)),
+        Some("°".as_bytes().to_vec())
+    );
+
+    // Atalhos normais continuam preservados.
+    assert_eq!(
+        bytes(key(KeyCode::Char('f'), KeyModifiers::ALT)),
+        Some(b"\x1bf".to_vec())
+    );
+    assert_eq!(
+        bytes(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+        Some(vec![0x03])
+    );
+}
+
+#[test]
 fn encode_key_for_pty_handles_ctrl_ascii_and_rejects_non_ascii_ctrl() {
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
     let bytes = |k| encode_key_for_pty(k).map(|(b, l)| b[..l].to_vec());
@@ -538,10 +567,10 @@ fn encode_key_for_pty_handles_ctrl_ascii_and_rejects_non_ascii_ctrl() {
     );
     assert_eq!(
         bytes(key(
-            KeyCode::Char('\\'),
+            KeyCode::Char('a'),
             KeyModifiers::CONTROL | KeyModifiers::ALT
         )),
-        Some(vec![0x1b, 0x1c])
+        Some(vec![0x1b, 0x01])
     );
     assert_eq!(bytes(key(KeyCode::Char('é'), KeyModifiers::CONTROL)), None);
     assert_eq!(

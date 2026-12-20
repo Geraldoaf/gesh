@@ -155,7 +155,9 @@ impl SearchUi {
                 }
                 SearchAction::Continue
             }
-            KeyCode::Char(c) if !ctrl && !alt => {
+            KeyCode::Char(c)
+                if (!ctrl && !alt) || crate::pty::keys::is_altgr_char(c, ctrl, alt) =>
+            {
                 self.query.push(c);
                 self.refresh(engine, pwd);
                 SearchAction::Continue
@@ -417,5 +419,29 @@ mod tests {
         assert!(!rendered.contains('\x7f'));
         assert!(!rendered.contains('\u{009b}'));
         assert!(rendered.contains("echo [31mred[0mline1 line2 !"));
+    }
+
+    #[test]
+    fn handle_key_accepts_altgr_chars_in_query() {
+        let engine = Engine::in_memory(EngineConfig::default());
+        let mut ui = SearchUi::new();
+        ui.open("", &engine, "/proj/a");
+
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        for ch in ['/', '?', '@', '°'] {
+            assert_eq!(
+                ui.handle_key(KeyEvent::new(KeyCode::Char(ch), altgr), &engine, "/proj/a"),
+                SearchAction::Continue
+            );
+        }
+        assert_eq!(
+            ui.handle_key(
+                KeyEvent::new(KeyCode::Char('°'), KeyModifiers::ALT),
+                &engine,
+                "/proj/a"
+            ),
+            SearchAction::Continue
+        );
+        assert_eq!(ui.query(), "/?@°°");
     }
 }

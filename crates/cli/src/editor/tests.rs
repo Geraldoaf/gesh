@@ -1180,3 +1180,236 @@ fn tab_and_right_quote_paths_with_metacharacters() {
         "'a$b`x`.txt'"
     );
 }
+
+#[test]
+fn flag_completion_shows_ghost_text_and_accepts_with_right_arrow() {
+    let dir = TempDir::new("flag_ghost");
+    let config_dir = dir.0.join("config");
+    let cache_dir = dir.0.join("cache");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        config_dir.join("pacman.toml"),
+        "[[flags]]\nflag = '-S'\ndescription = 'Synchronize packages'\n\n[[flags]]\nflag = '-R'\ndescription = 'Remove packages'\n",
+    )
+    .unwrap();
+
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.flag_completions =
+        crate::flag_completion::FlagCompletionStore::with_dirs(config_dir, cache_dir, false);
+    editor.buffer = "pacman ".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.refresh_suggestions(&engine, "/");
+
+    assert_eq!(editor.current_ghost_suffix(), Some("-S"));
+
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(editor.buffer, "pacman -S");
+}
+
+#[test]
+fn flag_completion_opens_pager_with_descriptions_on_double_tab_and_shift_tab() {
+    let dir = TempDir::new("flag_pager");
+    let config_dir = dir.0.join("config");
+    let cache_dir = dir.0.join("cache");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::write(
+        config_dir.join("pacman.toml"),
+        "[[flags]]\nflag = '-S'\ndescription = 'Synchronize packages'\n\n[[flags]]\nflag = '--sync'\ndescription = 'Synchronize packages (long)'\n",
+    )
+    .unwrap();
+
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.flag_completions =
+        crate::flag_completion::FlagCompletionStore::with_dirs(config_dir, cache_dir, false);
+    editor.buffer = "pacman -".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.refresh_suggestions(&engine, "/");
+
+    // Shift+Tab opens pager directly with flag descriptions
+    editor.handle_key(
+        KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        &engine,
+        "/",
+    );
+    assert!(editor.pager.is_active());
+    let cands = editor.pager.candidates();
+    assert_eq!(cands.len(), 2);
+    assert_eq!(cands[0].display, "-S");
+    assert!(cands[0].is_flag);
+    assert_eq!(
+        cands[0].description.as_deref(),
+        Some("Synchronize packages")
+    );
+
+    // Rendered pager contains description
+    let mut rendered = String::new();
+    editor.pager.render_into(&mut rendered, 80);
+    assert!(rendered.contains("Synchronize packages"));
+
+    // Accepting appends trailing space without quoting
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(editor.buffer, "pacman -S ");
+}
+
+#[test]
+fn correction_prompt_flow_on_enter() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.add_shell_commands(["vim", "rm"]);
+
+    // Enter on `vin foo.txt` opens correction prompt
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Continue
+    );
+    assert!(editor.correction_prompt.is_active());
+
+    // Enter accepts correction
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Submit("vim foo.txt".to_string())
+    );
+    assert!(!editor.correction_prompt.is_active());
+
+    // 's' also accepts correction
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Submit("vim foo.txt".to_string())
+    );
+
+    // 'n' runs original
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Submit("vin foo.txt".to_string())
+    );
+
+    // 'e' populates buffer for editing
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Continue
+    );
+    assert!(!editor.correction_prompt.is_active());
+    assert_eq!(editor.buffer, "vim foo.txt");
+    assert_eq!(editor.cursor, "vim foo.txt".len());
+
+    // Esc cancels prompt and keeps original buffer
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &engine,
+            "/"
+        ),
+        EditorAction::Continue
+    );
+    assert!(!editor.correction_prompt.is_active());
+    assert_eq!(editor.buffer, "vin foo.txt");
+}
+
+#[test]
+fn correction_prompt_respects_config_flag() {
+    let cfg = EngineConfig {
+        correct_commands: false,
+        ..Default::default()
+    };
+    let engine = Engine::in_memory(cfg);
+    let mut editor = LineEditor::new();
+    editor.add_shell_commands(["vim"]);
+
+    editor.buffer = "vin foo.txt".to_string();
+    editor.cursor = editor.buffer.len();
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &engine,
+            "/",
+        ),
+        EditorAction::Submit("vin foo.txt".to_string())
+    );
+    assert!(!editor.correction_prompt.is_active());
+}
+
+#[test]
+fn editor_inserts_altgr_chars() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+    for ch in ['/', '?', '@', '°'] {
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(KeyCode::Char(ch), altgr), &engine, "/"),
+            EditorAction::Continue
+        );
+    }
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('°'), KeyModifiers::ALT),
+            &engine,
+            "/"
+        ),
+        EditorAction::Continue
+    );
+    assert_eq!(editor.buffer, "/?@°°");
+    assert_eq!(editor.cursor, "/?@°°".len());
+}

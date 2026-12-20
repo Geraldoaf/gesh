@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 impl LineEditor {
     pub(super) fn gather_pager_candidates(
-        &self,
+        &mut self,
         buffer: &str,
         cursor: usize,
         pwd: &str,
@@ -25,11 +25,32 @@ impl LineEditor {
                                 replacement: cmd,
                                 is_dir: false,
                                 is_command: true,
+                                is_flag: false,
+                                description: None,
                             })
                             .collect();
                         return Some((cands, start));
                     }
                 }
+            }
+        }
+
+        if !prefer_commands {
+            if let Some((token_start, flags)) =
+                self.flag_completions.complete_flags(buffer, cursor, 64)
+            {
+                let cands = flags
+                    .into_iter()
+                    .map(|f| PathCandidate {
+                        display: f.flag.clone(),
+                        replacement: f.flag,
+                        is_dir: false,
+                        is_command: false,
+                        is_flag: true,
+                        description: f.description,
+                    })
+                    .collect();
+                return Some((cands, token_start));
             }
         }
 
@@ -57,6 +78,8 @@ impl LineEditor {
                                 replacement: cmd,
                                 is_dir: false,
                                 is_command: true,
+                                is_flag: false,
+                                description: None,
                             })
                             .collect();
                         return Some((cands, start));
@@ -77,7 +100,7 @@ impl LineEditor {
         } else if let Some(cand) = self.inline_candidates.get(self.inline_idx).cloned() {
             let end = self.cursor.min(self.buffer.len());
             let start = cand.token_start.min(end);
-            let repl = if cand.is_command {
+            let repl = if cand.is_command || cand.is_flag {
                 cand.replacement.clone()
             } else {
                 quote_completed_path(&cand.replacement)

@@ -1,6 +1,6 @@
 use crate::fxhash::FxHashMap;
+use crate::history_list::CommandStats;
 use crate::interner::{CmdId, CommandInterner};
-use crate::radix::CommandStats;
 
 pub(crate) type TransitionMap = FxHashMap<CmdId, Vec<(CmdId, CommandStats)>>;
 

@@ -36,6 +36,8 @@ pub struct EngineConfig {
     /// Se true, restringe sugestões inline à árvore de comandos do diretório atual ($PWD).
     /// O histórico global continua acessível via busca interativa (Ctrl+R).
     pub strict_dir: bool,
+    /// Se true, sugere correções ao pressionar Enter para erros de digitação, `cd..` e `ssh ip@usuario`.
+    pub correct_commands: bool,
     /// Abreviações expandidas ao digitar espaço ou Enter (ex: `gst = "git status"`).
     pub abbreviations: HashMap<String, String>,
     /// Aliases por sufixo de arquivo (ex: `rs = "nvim"`).
@@ -59,6 +61,7 @@ impl Default for EngineConfig {
             weight_stack: 4.0,
             auto_cd: false,
             strict_dir: true,
+            correct_commands: true,
             abbreviations: HashMap::new(),
             suffix_aliases: HashMap::new(),
         }
@@ -82,6 +85,7 @@ const KNOWN_KEYS: &[&str] = &[
     "weight_stack",
     "auto_cd",
     "strict_dir",
+    "correct_commands",
     "abbreviations",
     "suffix_aliases",
 ];
@@ -243,6 +247,10 @@ auto_cd = false
 # Defina `strict_dir = false` para habilitar fallback entre diretórios, stack e histórico global.
 strict_dir = true
 
+# Sugere correções ao pressionar Enter (typos no comando, `cd..` e `ssh ip@usuario`)
+# Prompt for command corrections on Enter (command typos, `cd..`, and `ssh ip@user`)
+correct_commands = true
+
 # Abreviações expandidas com Espaço/Enter / Abbreviations expanded on Space/Enter
 [abbreviations]
 # gst = "git status"
@@ -278,6 +286,7 @@ mod tests {
         assert_eq!(parsed.fuzzy_fallback, def.fuzzy_fallback);
         assert_eq!(parsed.auto_cd, def.auto_cd);
         assert_eq!(parsed.strict_dir, def.strict_dir);
+        assert_eq!(parsed.correct_commands, def.correct_commands);
         assert!(parsed.abbreviations.is_empty());
         assert!(parsed.suffix_aliases.is_empty());
     }

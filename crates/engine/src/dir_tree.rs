@@ -1,18 +1,18 @@
 use crate::fxhash::FxHashMap;
+use crate::history_list::{CommandStats, HistoryList};
 use crate::interner::{CmdId, CommandInterner};
-use crate::radix::{CommandStats, RadixTrie};
 use std::path::{Component, Path};
 
-/// Nó da arena de diretórios: cada segmento de caminho tem sua própria RadixTrie de comandos.
+/// Nó da arena de diretórios: cada segmento de caminho tem sua própria `HistoryList` (MRU).
 #[derive(Debug)]
 struct DirNode {
     full_path: Box<str>,
     parent: Option<usize>,
-    trie: RadixTrie,
+    list: HistoryList,
     children: FxHashMap<Box<str>, usize>,
 }
 
-/// Contexto de tries resolvido via índice direto `by_path` (O(1)) ou travessia fallback.
+/// Contexto de listas resolvido via índice direto `by_path` (O(1)) ou travessia fallback.
 pub(crate) struct DirContext<'a> {
     nodes: &'a [DirNode],
     exact_idx: Option<usize>,
@@ -21,35 +21,35 @@ pub(crate) struct DirContext<'a> {
 
 impl<'a> DirContext<'a> {
     #[inline]
-    pub fn exact(&self) -> Option<&'a RadixTrie> {
-        self.exact_idx.map(|idx| &self.nodes[idx].trie)
+    pub fn exact(&self) -> Option<&'a HistoryList> {
+        self.exact_idx.map(|idx| &self.nodes[idx].list)
     }
 
     #[inline]
-    pub fn parent(&self) -> Option<&'a RadixTrie> {
-        self.parent_idx.map(|idx| &self.nodes[idx].trie)
+    pub fn parent(&self) -> Option<&'a HistoryList> {
+        self.parent_idx.map(|idx| &self.nodes[idx].list)
     }
 
-    pub fn for_each_sibling(&self, mut f: impl FnMut(&'a RadixTrie)) {
+    pub fn for_each_sibling(&self, mut f: impl FnMut(&'a HistoryList)) {
         if let Some(p_idx) = self.parent_idx {
             for &child_idx in self.nodes[p_idx].children.values() {
                 if Some(child_idx) != self.exact_idx {
-                    f(&self.nodes[child_idx].trie);
+                    f(&self.nodes[child_idx].list);
                 }
             }
         }
     }
 }
 
-/// Árvore de dois níveis:
+/// Árvore de diretórios + listas MRU:
 /// - Nível 1: Hierarquia de diretórios ($PWD) em arena + índice hash O(1) `by_path`
-/// - Nível 2: RadixTrie de comandos internados por diretório + fallback global
+/// - Nível 2: `HistoryList` de comandos internados por diretório (ordenada por MRU) + lista global
 #[derive(Debug)]
 pub struct DirTree {
     interner: CommandInterner,
     nodes: Vec<DirNode>,
     by_path: FxHashMap<Box<str>, usize>,
-    global: RadixTrie,
+    global: HistoryList,
 }
 
 impl Default for DirTree {
@@ -69,7 +69,7 @@ impl DirTree {
         let root = DirNode {
             full_path: root_path.clone(),
             parent: None,
-            trie: RadixTrie::new(),
+            list: HistoryList::new(),
             children: FxHashMap::default(),
         };
         let mut by_path = FxHashMap::default();
@@ -78,7 +78,7 @@ impl DirTree {
             interner,
             nodes: vec![root],
             by_path,
-            global: RadixTrie::new(),
+            global: HistoryList::new(),
         }
     }
 
@@ -93,7 +93,7 @@ impl DirTree {
     }
 
     #[inline]
-    pub(crate) fn global_trie(&self) -> &RadixTrie {
+    pub(crate) fn global_list(&self) -> &HistoryList {
         &self.global
     }
 
@@ -150,11 +150,11 @@ impl DirTree {
         exit_code: i32,
     ) -> CmdId {
         let id = self.interner.intern(cmd);
-        self.global.insert(cmd, id, ts, exit_code);
+        self.global.record(id, ts, exit_code);
 
         if !pwd.is_empty() {
             let node_idx = self.ensure_dir(pwd);
-            self.nodes[node_idx].trie.insert(cmd, id, ts, exit_code);
+            self.nodes[node_idx].list.record(id, ts, exit_code);
         }
         id
     }
@@ -172,23 +172,22 @@ impl DirTree {
         exit_code: i32,
     ) -> CmdId {
         let id = self.interner.intern(cmd);
-        self.global.insert(cmd, id, ts, exit_code);
+        self.global.record(id, ts, exit_code);
         id
     }
 
     /// Insere estatísticas consolidadas diretamente no índice global (sem duplicar em diretórios).
     pub fn insert_global_stats(&mut self, cmd: &str, stats: CommandStats) {
         let id = self.interner.intern(cmd);
-        self.global.insert_stats(cmd, id, stats);
+        self.global.insert_stats(id, stats);
     }
 
     /// Insere estatísticas globais usando um [`CmdId`] já internado (Snapshot v3).
     pub fn insert_global_with_id(&mut self, id: CmdId, stats: CommandStats) {
-        let cmd = self.interner.get(id);
-        self.global.insert_stats(cmd, id, stats);
+        self.global.insert_stats(id, stats);
     }
 
-    /// Insere estatísticas consolidadas apenas na trie do diretório especificado.
+    /// Insere estatísticas consolidadas apenas na lista do diretório especificado.
     pub fn insert_dir_only_stats(&mut self, pwd: &str, cmd: &str, stats: CommandStats) {
         if pwd.is_empty() {
             return;
@@ -214,8 +213,7 @@ impl DirTree {
         id: CmdId,
         stats: CommandStats,
     ) {
-        let cmd = self.interner.get(id);
-        self.nodes[node_idx].trie.insert_stats(cmd, id, stats);
+        self.nodes[node_idx].list.insert_stats(id, stats);
     }
 
     /// Garante a criação do nó correspondente a `pwd` e retorna seu índice na arena.
@@ -246,7 +244,7 @@ impl DirTree {
                         self.nodes.push(DirNode {
                             full_path: full_box.clone(),
                             parent: Some(cur_idx),
-                            trie: RadixTrie::new(),
+                            list: HistoryList::new(),
                             children: FxHashMap::default(),
                         });
                         self.nodes[cur_idx].children.insert(seg_box, new_idx);
@@ -282,41 +280,36 @@ impl DirTree {
     /// Itera sobre todos os pares `(pwd, cmd, stats)` armazenados por diretório.
     pub fn for_each_dir_entry(&self, mut f: impl FnMut(&str, &str, CommandStats)) {
         for node in &self.nodes {
-            if !node.trie.is_empty() {
+            if !node.list.is_empty() {
                 let pwd = node.full_path.as_ref();
-                node.trie.for_each_entry(|id, stats| {
+                node.list.for_each_entry(|id, stats| {
                     f(pwd, self.interner.get(id), stats);
                 });
             }
         }
     }
 
-    /// Itera sobre cada diretório não vazio agrupando sua `RadixTrie` (Snapshot v3).
-    pub(crate) fn for_each_dir_grouped<'a>(&'a self, mut f: impl FnMut(&'a str, &'a RadixTrie)) {
+    /// Itera sobre cada diretório não vazio agrupando sua `HistoryList` (Snapshot v3).
+    pub(crate) fn for_each_dir_grouped<'a>(&'a self, mut f: impl FnMut(&'a str, &'a HistoryList)) {
         for node in &self.nodes {
-            if !node.trie.is_empty() {
-                f(node.full_path.as_ref(), &node.trie);
+            if !node.list.is_empty() {
+                f(node.full_path.as_ref(), &node.list);
             }
         }
     }
 
-    /// Busca exata de estatísticas para `(cmd, id)` em uma trie específica.
-    pub(crate) fn find_trie_stats(trie: &RadixTrie, cmd: &str, id: CmdId) -> Option<CommandStats> {
-        let node = trie.find_prefix_root(cmd)?;
-        let (eid, stats) = node.entry()?;
-        if eid == id {
-            Some(stats)
-        } else {
-            None
-        }
+    /// Busca exata de estatísticas para `id` em uma lista específica.
+    #[inline]
+    pub(crate) fn find_list_stats(list: &HistoryList, id: CmdId) -> Option<CommandStats> {
+        list.get(id)
     }
 
     /// Retorna `(total_directories, top_directories)` ordenados por quantidade de comandos únicos.
     pub(crate) fn dir_stats_summary(&self, limit: usize) -> (usize, Vec<(String, usize)>) {
         let mut dirs = Vec::new();
         for node in &self.nodes {
-            if !node.trie.is_empty() {
-                dirs.push((node.full_path.to_string(), node.trie.len()));
+            if !node.list.is_empty() {
+                dirs.push((node.full_path.to_string(), node.list.len()));
             }
         }
         let total = dirs.len();
@@ -340,7 +333,7 @@ impl DirTree {
     pub fn query_exact(&self, pwd: &str, prefix: &str) -> Vec<(String, CommandStats)> {
         let ctx = self.resolve_context(pwd);
         match ctx.exact() {
-            Some(trie) => self.collect_trie_prefix(trie, prefix),
+            Some(list) => self.collect_list_prefix(list, prefix),
             None => Vec::new(),
         }
     }
@@ -349,12 +342,15 @@ impl DirTree {
     pub fn query_nearby(&self, pwd: &str, prefix: &str) -> Vec<(String, CommandStats)> {
         let ctx = self.resolve_context(pwd);
         let mut out = match ctx.parent() {
-            Some(trie) => self.collect_trie_prefix(trie, prefix),
+            Some(list) => self.collect_list_prefix(list, prefix),
             None => Vec::new(),
         };
-        ctx.for_each_sibling(|sibling_trie| {
-            for (id, stats) in sibling_trie.query_prefix_ids(prefix) {
-                out.push((self.interner.get(id).to_string(), stats));
+        ctx.for_each_sibling(|sibling_list| {
+            for (id, stats) in sibling_list.iter_mru() {
+                let cmd = self.interner.get(id);
+                if cmd.starts_with(prefix) {
+                    out.push((cmd.to_string(), stats));
+                }
             }
         });
         out
@@ -362,17 +358,19 @@ impl DirTree {
 
     /// Consulta comandos no histórico global.
     pub fn query_global(&self, prefix: &str) -> Vec<(String, CommandStats)> {
-        self.collect_trie_prefix(&self.global, prefix)
+        self.collect_list_prefix(&self.global, prefix)
     }
 
     pub fn global_len(&self) -> usize {
         self.global.len()
     }
 
-    fn collect_trie_prefix(&self, trie: &RadixTrie, prefix: &str) -> Vec<(String, CommandStats)> {
-        trie.query_prefix_ids(prefix)
-            .into_iter()
-            .map(|(id, stats)| (self.interner.get(id).to_string(), stats))
+    fn collect_list_prefix(&self, list: &HistoryList, prefix: &str) -> Vec<(String, CommandStats)> {
+        list.iter_mru()
+            .filter_map(|(id, stats)| {
+                let cmd = self.interner.get(id);
+                cmd.starts_with(prefix).then(|| (cmd.to_string(), stats))
+            })
             .collect()
     }
 }

@@ -1,7 +1,7 @@
 use super::snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
 use super::*;
 use crate::fs_util::ensure_private_dir;
-use crate::radix::CommandStats;
+use crate::history_list::CommandStats;
 use std::fs::OpenOptions;
 
 type TreeState = (

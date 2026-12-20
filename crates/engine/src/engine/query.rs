@@ -1,8 +1,8 @@
 use super::suggest::source_rank;
 use super::{unix_now, Engine, EngineStats, SearchScope, Suggestion, SuggestionSource};
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::history_list::{CommandStats, HistoryList};
 use crate::interner::CmdId;
-use crate::radix::RadixTrie;
 use crate::score::{compute_score, path_validity_factor};
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -141,7 +141,7 @@ impl Engine {
             let remaining = limit - results.len();
             let mut heap: BinaryHeap<Reverse<RecentEntry<'_>>> =
                 BinaryHeap::with_capacity(remaining + 1);
-            self.tree.global_trie().for_each_entry(|id, stats| {
+            self.tree.global_list().for_each_entry(|id, stats| {
                 if seen.contains(&id) {
                     return;
                 }
@@ -307,10 +307,10 @@ impl Engine {
             }
         };
 
-        let mut best: FxHashMap<CmdId, (f64, crate::radix::CommandStats, SuggestionSource)> =
+        let mut best: FxHashMap<CmdId, (f64, CommandStats, SuggestionSource)> =
             FxHashMap::default();
-        let mut collect_trie = |trie: &RadixTrie, weight: f64, source: SuggestionSource| {
-            trie.for_each_entry(|id, stats| {
+        let mut collect_list = |list: &HistoryList, weight: f64, source: SuggestionSource| {
+            list.for_each_entry(|id, stats| {
                 let cmd = interner.get(id);
                 let Some(bonus) = match_bonus(id, cmd) else {
                     return;
@@ -334,7 +334,7 @@ impl Engine {
         match scope {
             SearchScope::Directory => {
                 if let Some(exact) = ctx.exact() {
-                    collect_trie(
+                    collect_list(
                         exact,
                         self.config.weight_exact_dir,
                         SuggestionSource::ExactDir,
@@ -343,28 +343,28 @@ impl Engine {
             }
             SearchScope::Global => {
                 if let Some(exact) = ctx.exact() {
-                    collect_trie(
+                    collect_list(
                         exact,
                         self.config.weight_exact_dir,
                         SuggestionSource::ExactDir,
                     );
                 }
                 if let Some(parent) = ctx.parent() {
-                    collect_trie(
+                    collect_list(
                         parent,
                         self.config.weight_nearby_dir,
                         SuggestionSource::NearbyDir,
                     );
                 }
                 ctx.for_each_sibling(|sibling| {
-                    collect_trie(
+                    collect_list(
                         sibling,
                         self.config.weight_nearby_dir,
                         SuggestionSource::NearbyDir,
                     );
                 });
-                collect_trie(
-                    self.tree.global_trie(),
+                collect_list(
+                    self.tree.global_list(),
                     self.config.weight_global,
                     SuggestionSource::Global,
                 );

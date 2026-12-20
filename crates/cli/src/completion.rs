@@ -11,6 +11,25 @@ pub enum PathFilter {
     ReadFile,
     FilesFirst,
     EnvFile,
+    None,
+}
+
+fn count_positional_args<'a>(args: impl Iterator<Item = &'a str>) -> usize {
+    let mut count = 0;
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash {
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg.starts_with('-') && arg != "-" {
+                continue;
+            }
+        }
+        count += 1;
+    }
+    count
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,13 +55,26 @@ pub fn path_filter_for_buffer(buffer: &str, token_start: usize) -> PathFilter {
             continue;
         }
         return match name {
-            "cd" | "pushd" | "rmdir" | "gesh_add_path" | "add_path" => PathFilter::DirsOnly,
+            "cd" | "pushd" | "gesh_add_path" | "add_path" => {
+                if count_positional_args(iter) >= 1 {
+                    PathFilter::None
+                } else {
+                    PathFilter::DirsOnly
+                }
+            }
+            "rmdir" => PathFilter::DirsOnly,
             "cat" | "bat" | "less" | "more" | "head" | "tail" | "source" | "." | "wc" | "jq" => {
                 PathFilter::ReadFile
             }
             "nvim" | "vim" | "vi" | "nano" | "code" | "micro" | "hx" | "emacs" | "rm" | "cp"
             | "mv" | "chmod" | "chown" => PathFilter::FilesFirst,
-            "load_env" => PathFilter::EnvFile,
+            "load_env" => {
+                if count_positional_args(iter) >= 1 {
+                    PathFilter::None
+                } else {
+                    PathFilter::EnvFile
+                }
+            }
             "gesh_env" => {
                 let mut subcmd: Option<&str> = None;
                 let mut saw_from = false;
@@ -73,6 +105,8 @@ pub struct PathCandidate {
     pub replacement: String,
     pub is_dir: bool,
     pub is_command: bool,
+    pub is_flag: bool,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +174,10 @@ pub(crate) fn complete_path_detailed_with_home(
         .map(|i| i + before[i..].chars().next().map_or(1, char::len_utf8))
         .unwrap_or(0);
     let token = &before[token_start..];
+    let filter = path_filter_for_buffer(buffer, token_start);
+    if filter == PathFilter::None {
+        return None;
+    }
 
     if token == "~" {
         if let Some(home) = home_dir {
@@ -152,6 +190,8 @@ pub(crate) fn complete_path_detailed_with_home(
                         replacement: "~/".to_string(),
                         is_dir: true,
                         is_command: false,
+                        is_flag: false,
+                        description: None,
                     }],
                 });
             }
@@ -240,7 +280,6 @@ pub(crate) fn complete_path_detailed_with_home(
         active_dirs = next_dirs;
     }
 
-    let filter = path_filter_for_buffer(buffer, token_start);
     let last_seg = raw_segments[last_idx];
     let token_dir_part = match token.rfind('/') {
         Some(idx) => &token[..=idx],
@@ -266,6 +305,8 @@ pub(crate) fn complete_path_detailed_with_home(
                     replacement: rep,
                     is_dir: true,
                     is_command: false,
+                    is_flag: false,
+                    description: None,
                 });
                 if candidates.len() >= MAX_CANDIDATES {
                     break;
@@ -309,7 +350,7 @@ pub(crate) fn complete_path_detailed_with_home(
                 PathFilter::ReadFile | PathFilter::FilesFirst => {
                     dir_items.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
                 }
-                PathFilter::Any | PathFilter::DirsOnly => {
+                PathFilter::Any | PathFilter::DirsOnly | PathFilter::None => {
                     dir_items.sort_by(|a, b| a.0.cmp(&b.0));
                 }
             }
@@ -333,6 +374,8 @@ pub(crate) fn complete_path_detailed_with_home(
                     replacement: rep,
                     is_dir,
                     is_command: false,
+                    is_flag: false,
+                    description: None,
                 });
                 if candidates.len() >= MAX_CANDIDATES {
                     break;
@@ -363,7 +406,7 @@ pub(crate) fn complete_path_detailed_with_home(
                     .then_with(|| a.replacement.cmp(&b.replacement))
             });
         }
-        PathFilter::Any | PathFilter::DirsOnly => {
+        PathFilter::Any | PathFilter::DirsOnly | PathFilter::None => {
             if active_dirs.len() > 1 {
                 candidates.sort_by(|a, b| a.replacement.cmp(&b.replacement));
             }
@@ -930,6 +973,53 @@ mod tests {
                 "bin/",
                 "envs/"
             ]
+        );
+    }
+
+    #[test]
+    fn single_arg_commands_stop_completing_after_first_positional_arg() {
+        let tmp = TempDir::new("single_arg");
+        fs::create_dir_all(tmp.0.join("android")).unwrap();
+        fs::create_dir_all(tmp.0.join("docs")).unwrap();
+        fs::write(tmp.0.join("file1"), b"a").unwrap();
+        fs::write(tmp.0.join("alpha.txt"), b"b").unwrap();
+
+        // Single-argument commands stop after 1 positional arg
+        assert_eq!(path_filter_for_buffer("cd dir/ a", 8), PathFilter::None);
+        assert_eq!(path_filter_for_buffer("cd dir/ ", 8), PathFilter::None);
+        assert_eq!(complete_path_detailed("cd dir/ a", 9, tmp.path()), None);
+        assert!(suggest_inline_paths("cd dir/ a", 9, tmp.path(), 5).is_empty());
+        assert!(suggest_inline_paths("cd dir/ ", 8, tmp.path(), 5).is_empty());
+
+        // Flags do not count as positional arguments; `-` does
+        assert_eq!(path_filter_for_buffer("cd -L ", 6), PathFilter::DirsOnly);
+        assert_eq!(path_filter_for_buffer("cd -L dir/ a", 11), PathFilter::None);
+        assert_eq!(path_filter_for_buffer("cd - a", 5), PathFilter::None);
+
+        // Other single-argument commands
+        assert_eq!(path_filter_for_buffer("pushd dir/ a", 11), PathFilter::None);
+        assert_eq!(
+            path_filter_for_buffer("load_env .env a", 14),
+            PathFilter::None
+        );
+
+        // Multi-argument commands keep completing paths for 2nd+ args
+        assert_eq!(
+            path_filter_for_buffer("cp file1 a", 9),
+            PathFilter::FilesFirst
+        );
+        assert_eq!(
+            path_filter_for_buffer("cp file1 ", 9),
+            PathFilter::FilesFirst
+        );
+        let cp_cands = suggest_inline_paths("cp file1 a", 10, tmp.path(), 5);
+        assert!(!cp_cands.is_empty());
+        assert_eq!(cp_cands[0].replacement, "alpha.txt");
+
+        // New command segment resets positional count
+        assert_eq!(
+            path_filter_for_buffer("cd dir/ && cp ", 14),
+            PathFilter::FilesFirst
         );
     }
 }

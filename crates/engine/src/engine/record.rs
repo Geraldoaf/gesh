@@ -525,7 +525,7 @@ fn apply_event_in_memory(
         f.index_command(next_id, cmd);
     }
     if let Some(s) = stack {
-        s.record(pwd, cmd, next_id, ts, exit_code, home_dir);
+        s.record(pwd, next_id, ts, exit_code, home_dir);
     }
 
     if let Some(prev) = prev_cmd {

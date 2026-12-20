@@ -1,5 +1,5 @@
 mod guards;
-mod keys;
+pub(crate) mod keys;
 mod osc;
 mod rcfile;
 #[cfg(test)]
@@ -7,7 +7,7 @@ mod tests;
 
 use crate::cli_io::{sanitize_terminal_text, shell_quote};
 use crate::editor::{EditorAction, LineEditor};
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use gesh_engine::{config::EngineConfig, write_prepared_snapshot, Engine, PreparedSnapshot};
 use guards::{RawTerminalGuard, ReaderShutdownGuard, TerminalPanicHookGuard};
@@ -294,27 +294,29 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
                         editor.render(&mut stdout, &pwd, true)?;
                     }
                 },
-                Event::Key(key) => match ShellMode::from_u8(mode.load(Ordering::Acquire)) {
-                    ShellMode::Passthrough => {
-                        if let Some((bytes, len)) = encode_key_for_pty(key) {
-                            let _ = pty_writer.write_all(&bytes[..len]);
-                            let _ = pty_writer.flush();
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    match ShellMode::from_u8(mode.load(Ordering::Acquire)) {
+                        ShellMode::Passthrough => {
+                            if let Some((bytes, len)) = encode_key_for_pty(key) {
+                                let _ = pty_writer.write_all(&bytes[..len]);
+                                let _ = pty_writer.flush();
+                            }
+                        }
+                        ShellMode::PromptEditing => {
+                            handle_prompt_key(
+                                key,
+                                &mut editor,
+                                &mut stdout,
+                                &mut pty_writer,
+                                &state,
+                                &mode,
+                                &prompt_col_atomic,
+                                &engine_slot,
+                                &mut cached_engine,
+                            )?;
                         }
                     }
-                    ShellMode::PromptEditing => {
-                        handle_prompt_key(
-                            key,
-                            &mut editor,
-                            &mut stdout,
-                            &mut pty_writer,
-                            &state,
-                            &mode,
-                            &prompt_col_atomic,
-                            &engine_slot,
-                            &mut cached_engine,
-                        )?;
-                    }
-                },
+                }
                 _ => {}
             }
         }

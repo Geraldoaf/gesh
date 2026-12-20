@@ -1,9 +1,26 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+/// Identifica caracteres produzidos via AltGr (ex.: `/`, `?`, `@`, `°`) que
+/// alguns terminais reportam como `CTRL|ALT` (ou `ALT` em não-ASCII).
+#[inline]
+pub(crate) fn is_altgr_char(c: char, ctrl: bool, alt: bool) -> bool {
+    (ctrl && alt && !c.is_ascii_alphabetic()) || (alt && !ctrl && !c.is_ascii())
+}
+
 /// Converte um `KeyEvent` do crossterm em bytes VT100/xterm para enviar no modo Passthrough.
 pub(super) fn encode_key_for_pty(key: KeyEvent) -> Option<([u8; 8], usize)> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // Caracteres produzidos via AltGr: envia direto em UTF-8, sem prefixo ESC
+    // nem conversão para byte de controle.
+    if let KeyCode::Char(c) = key.code {
+        if is_altgr_char(c, ctrl, alt) {
+            let mut buf = [0u8; 8];
+            let len = c.encode_utf8(&mut buf).len();
+            return Some((buf, len));
+        }
+    }
 
     let mut buf = [0u8; 8];
     let mut len = 0usize;
