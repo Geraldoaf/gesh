@@ -44,8 +44,6 @@ pub struct PathMutationReport {
     pub store_changed: bool,
 }
 
-
-
 pub fn split_path_var(raw: &str) -> Vec<String> {
     raw.split(':')
         .filter(|s| !s.is_empty())
@@ -168,7 +166,11 @@ pub fn resolve_dir_path(raw: &str, pwd: &str, home: &str, force: bool) -> Result
     }
 }
 
-pub(super) fn resolve_rm_candidates(raw: &str, pwd: &str, home: &str) -> Result<Vec<String>, String> {
+pub(super) fn resolve_rm_candidates(
+    raw: &str,
+    pwd: &str,
+    home: &str,
+) -> Result<Vec<String>, String> {
     let expanded = expand_tilde_and_pwd(raw, pwd, home)?;
     let mut candidates = Vec::new();
     let lexical = normalize_lexical(&expanded);
@@ -189,13 +191,15 @@ pub(super) fn resolve_rm_candidates(raw: &str, pwd: &str, home: &str) -> Result<
     Ok(candidates)
 }
 
-
 pub fn load_path_store(path: &Path) -> Result<PathStore, String> {
     match fs::read_to_string(path) {
         Ok(content) => toml::from_str::<PathStore>(&content)
             .map_err(|err| format!("Erro ao ler '{}': {err}", sanitize_terminal_path(path))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(PathStore::default()),
-        Err(err) => Err(format!("Erro ao abrir '{}': {err}", sanitize_terminal_path(path))),
+        Err(err) => Err(format!(
+            "Erro ao abrir '{}': {err}",
+            sanitize_terminal_path(path)
+        )),
     }
 }
 

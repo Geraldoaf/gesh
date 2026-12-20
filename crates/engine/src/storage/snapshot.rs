@@ -1,13 +1,53 @@
 use super::PreparedSnapshot;
 use crate::dir_tree::DirTree;
 use crate::fs_util::{atomic_write_bytes, ensure_private_dir};
-use crate::fxhash::FxHashMap;
+use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::interner::{CmdId, CommandInterner};
 use crate::markov::MarkovTable;
 use crate::radix::CommandStats;
+use std::sync::OnceLock;
 
 pub(super) const SNAPSHOT_MAGIC: &[u8; 4] = b"GESH";
-pub(super) const SNAPSHOT_VERSION: u16 = 3;
+pub(super) const SNAPSHOT_VERSION: u16 = 4;
+const SNAPSHOT_CRC_LEN: usize = 4;
+
+fn crc32_table() -> &'static [u32; 256] {
+    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for i in 0..256u32 {
+            let mut c = i;
+            for _ in 0..8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1);
+                } else {
+                    c >>= 1;
+                }
+            }
+            table[i as usize] = c;
+        }
+        table
+    })
+}
+
+fn snapshot_crc32(data: &[u8]) -> u32 {
+    let table = crc32_table();
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ b as u32) & 0xFF) as usize;
+        crc = table[idx] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn split_snapshot_payload(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() <= SNAPSHOT_CRC_LEN {
+        return None;
+    }
+    let (payload, crc_bytes) = bytes.split_at(bytes.len() - SNAPSHOT_CRC_LEN);
+    let expected = u32::from_le_bytes(crc_bytes.try_into().ok()?);
+    (snapshot_crc32(payload) == expected).then_some(payload)
+}
 
 struct SnapReader<'a> {
     buf: &'a [u8],
@@ -82,7 +122,7 @@ pub fn write_prepared_snapshot(snap: &PreparedSnapshot) -> std::io::Result<()> {
     atomic_write_bytes(&snap.snapshot_path, &snap.bytes, Some(0o600), false)
 }
 
-pub(super) fn serialize_snapshot_v3(
+pub(super) fn serialize_snapshot_v4(
     wal_offset: u64,
     tree: &DirTree,
     markov: Option<&MarkovTable>,
@@ -125,10 +165,8 @@ pub(super) fn serialize_snapshot_v3(
         .map_err(|_| std::io::Error::other("dir_count exceeded u32::MAX"))?;
     let global_count = u32::try_from(tree.global_len())
         .map_err(|_| std::io::Error::other("global_len exceeded u32::MAX"))?;
-    let markov_global_count = u32::try_from(
-        markov.map_or(0, MarkovTable::global_transition_count),
-    )
-    .map_err(|_| std::io::Error::other("markov_global_count exceeded u32::MAX"))?;
+    let markov_global_count = u32::try_from(markov.map_or(0, MarkovTable::global_transition_count))
+        .map_err(|_| std::io::Error::other("markov_global_count exceeded u32::MAX"))?;
 
     let approx_cap = 64
         + interner.len() * 32
@@ -180,8 +218,7 @@ pub(super) fn serialize_snapshot_v3(
         m.for_each_global(|prev_id, next_id, stats| {
             buf.extend_from_slice(&prev_id.as_u32().to_le_bytes());
             buf.extend_from_slice(&next_id.as_u32().to_le_bytes());
-            buf.extend_from_slice(&stats.count.to_le_bytes());
-            buf.extend_from_slice(&stats.last_used.to_le_bytes());
+            push_stats(&mut buf, stats);
         });
     }
 
@@ -197,12 +234,15 @@ pub(super) fn serialize_snapshot_v3(
                 for &(next_id, stats) in list {
                     buf.extend_from_slice(&prev_id.as_u32().to_le_bytes());
                     buf.extend_from_slice(&next_id.as_u32().to_le_bytes());
-                    buf.extend_from_slice(&stats.count.to_le_bytes());
-                    buf.extend_from_slice(&stats.last_used.to_le_bytes());
+                    push_stats(&mut buf, stats);
                 }
             }
         });
     }
+
+    // Trailer CRC32 cobrindo todo o payload do snapshot v4
+    let crc = snapshot_crc32(&buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
 
     Ok(buf)
 }
@@ -233,12 +273,13 @@ pub(super) struct DecodedSnapshot {
 /// Validates and decodes a v3 binary snapshot in a single pass with zero unwraps.
 ///
 /// Pre-allocations are bounded by remaining buffer bytes so corrupt counts cannot OOM.
-pub(super) fn decode_snapshot_v3(
+pub(super) fn decode_snapshot_v4(
     bytes: &[u8],
     wal_file_len: u64,
     with_markov: bool,
 ) -> Option<DecodedSnapshot> {
-    let mut r = SnapReader::new(bytes);
+    let payload = split_snapshot_payload(bytes)?;
+    let mut r = SnapReader::new(payload);
     let magic = r.read_exact(4)?;
     if magic != SNAPSHOT_MAGIC {
         return None;
@@ -254,9 +295,16 @@ pub(super) fn decode_snapshot_v3(
 
     let cmd_count = r.read_u32()?;
     // Each serialized string has at least a 4-byte length prefix.
-    let mut cmd_strings: Vec<Box<str>> = Vec::with_capacity((cmd_count as usize).min(r.buf.len() / 4));
+    let cmd_cap = (cmd_count as usize).min(r.buf.len() / 4);
+    let mut cmd_strings: Vec<Box<str>> = Vec::with_capacity(cmd_cap);
+    let mut seen_cmds: FxHashSet<&str> =
+        FxHashSet::with_capacity_and_hasher(cmd_cap, Default::default());
     for _ in 0..cmd_count {
-        cmd_strings.push(r.read_str()?.into());
+        let s = r.read_str()?;
+        if !seen_cmds.insert(s) {
+            return None;
+        }
+        cmd_strings.push(s.into());
     }
     let interner = CommandInterner::from_unique_strings(cmd_strings);
     let mut tree = DirTree::from_interner(interner);
@@ -265,8 +313,13 @@ pub(super) fn decode_snapshot_v3(
     let dir_cap = (dir_count as usize).min(r.buf.len() / 4);
     let mut dir_pwds: Vec<&str> = Vec::with_capacity(dir_cap);
     let mut dir_nodes: Vec<usize> = Vec::with_capacity(dir_cap);
+    let mut seen_dirs: FxHashSet<&str> =
+        FxHashSet::with_capacity_and_hasher(dir_cap, Default::default());
     for _ in 0..dir_count {
         let pwd = r.read_str()?;
+        if !seen_dirs.insert(pwd) {
+            return None;
+        }
         dir_pwds.push(pwd);
         dir_nodes.push(tree.ensure_dir(pwd));
     }
@@ -307,25 +360,18 @@ pub(super) fn decode_snapshot_v3(
         if prev_id >= cmd_count || next_id >= cmd_count {
             return None;
         }
-        let count = r.read_u32()?;
-        let last_used = r.read_u64()?;
+        let stats = r.read_stats()?;
         if let Some(m) = markov.as_mut() {
-            m.insert_global_stats(
-                CmdId::from_raw(prev_id),
-                CmdId::from_raw(next_id),
-                CommandStats {
-                    count,
-                    last_used,
-                    last_exit_code: 0,
-                },
-            );
+            m.insert_global_stats(CmdId::from_raw(prev_id), CmdId::from_raw(next_id), stats);
         }
     }
 
     let markov_dir_group_count = r.read_u32()?;
+    let mut markov_pwd_buf = String::new();
     for _ in 0..markov_dir_group_count {
         let dir_id = r.read_u32()?;
-        let &pwd = dir_pwds.get(dir_id as usize)?;
+        let &raw_pwd = dir_pwds.get(dir_id as usize)?;
+        let pwd = crate::dir_tree::canonical_pwd(raw_pwd, &mut markov_pwd_buf);
         let trans_count = r.read_u32()?;
         for _ in 0..trans_count {
             let prev_id = r.read_u32()?;
@@ -333,18 +379,13 @@ pub(super) fn decode_snapshot_v3(
             if prev_id >= cmd_count || next_id >= cmd_count {
                 return None;
             }
-            let count = r.read_u32()?;
-            let last_used = r.read_u64()?;
+            let stats = r.read_stats()?;
             if let Some(m) = markov.as_mut() {
                 m.insert_dir_stats(
                     pwd,
                     CmdId::from_raw(prev_id),
                     CmdId::from_raw(next_id),
-                    CommandStats {
-                        count,
-                        last_used,
-                        last_exit_code: 0,
-                    },
+                    stats,
                 );
             }
         }

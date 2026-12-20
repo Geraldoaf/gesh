@@ -152,7 +152,6 @@ impl EngineSlot {
     }
 }
 
-
 /// Roda a sessão interativa do Bash iniciando o PTY/Bash imediatamente em paralelo
 /// ao carregamento do histórico em disco (`Engine::open_default`).
 pub fn run_pty_session_parallel() -> std::io::Result<()> {
@@ -190,10 +189,18 @@ fn run_pty_session_with_slot(engine_slot: Arc<EngineSlot>) -> std::io::Result<()
     let (tx, rx) = mpsc::channel::<LoopEvent>();
     let (compact_tx, compact_rx) = mpsc::sync_channel::<PreparedSnapshot>(2);
 
-    // Thread dedicada de persistência/compactação em background (sem lock de Engine)
+    // Thread dedicada de persistência/compactação em background (sem lock de Engine durante I/O)
+    let compact_slot = Arc::clone(&engine_slot);
     let compact_handle = std::thread::spawn(move || {
         while let Ok(snap) = compact_rx.recv() {
-            let _ = write_prepared_snapshot(&snap);
+            let res = write_prepared_snapshot(&snap);
+            let eng_arc = compact_slot.get_or_wait();
+            let mut eng = eng_arc.write().unwrap_or_else(|e| e.into_inner());
+            if res.is_ok() {
+                eng.confirm_snapshot_written(&snap);
+            } else {
+                eng.abort_pending_snapshot();
+            }
         }
     });
 
@@ -483,7 +490,11 @@ fn handle_osc_event(
             let record_data = {
                 let mut st = state_reader.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_cmd.take().map(|(pwd, cmd_str)| {
-                    let prev = st.prev_cmd.replace(cmd_str.clone());
+                    let prev = if cmd_str.starts_with(' ') {
+                        None
+                    } else {
+                        st.prev_cmd.replace(cmd_str.clone())
+                    };
                     (pwd, prev, cmd_str)
                 })
             };
@@ -491,10 +502,18 @@ fn handle_osc_event(
                 let eng_arc = cached_engine.get_or_insert_with(|| slot_reader.get_or_wait());
                 let snap = {
                     let mut eng = eng_arc.write().unwrap_or_else(|e| e.into_inner());
-                    eng.record_with_prev_deferred_compact(&pwd, prev.as_deref(), &cmd_str, exit_code)
+                    eng.record_with_prev_deferred_compact(
+                        &pwd,
+                        prev.as_deref(),
+                        &cmd_str,
+                        exit_code,
+                    )
                 };
                 if let Some(snap) = snap {
-                    let _ = compact_tx.try_send(snap);
+                    if compact_tx.try_send(snap).is_err() {
+                        let mut eng = eng_arc.write().unwrap_or_else(|e| e.into_inner());
+                        eng.abort_pending_snapshot();
+                    }
                 }
             }
         }
@@ -528,24 +547,36 @@ fn spawn_input_reader(
     tx_input: mpsc::Sender<LoopEvent>,
     stop_flag: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
+    const MAX_CONSECUTIVE_INPUT_ERRORS: u32 = 32;
     std::thread::spawn(move || {
+        let mut consecutive_errors = 0u32;
         while !stop_flag.load(Ordering::Acquire) {
             match event::poll(std::time::Duration::from_millis(50)) {
                 Ok(true) => match event::read() {
                     Ok(ev) => {
+                        consecutive_errors = 0;
                         if tx_input.send(LoopEvent::Input(ev)).is_err() {
                             break;
                         }
                     }
                     Err(err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors >= MAX_CONSECUTIVE_INPUT_ERRORS {
+                            let _ = tx_input.send(LoopEvent::InputError(err));
+                            break;
+                        }
+                    }
+                },
+                Ok(false) => {
+                    consecutive_errors = 0;
+                    continue;
+                }
+                Err(err) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= MAX_CONSECUTIVE_INPUT_ERRORS {
                         let _ = tx_input.send(LoopEvent::InputError(err));
                         break;
                     }
-                },
-                Ok(false) => continue,
-                Err(err) => {
-                    let _ = tx_input.send(LoopEvent::InputError(err));
-                    break;
                 }
             }
         }
@@ -597,7 +628,14 @@ fn handle_prompt_key(
             let cd_cmd = format!("cd -- {}", shell_quote(&target_dir));
             editor.set_prompt_col(prompt_col_atomic.load(Ordering::Acquire));
             editor.render_exit(stdout, &pwd, Some(&cd_cmd), true)?;
-            exit_prompt_mode(stdout, mode, pty_writer, b"\x1b[?2004l", cd_cmd.as_bytes(), true)?;
+            exit_prompt_mode(
+                stdout,
+                mode,
+                pty_writer,
+                b"\x1b[?2004l",
+                cd_cmd.as_bytes(),
+                true,
+            )?;
         }
         return Ok(());
     }
@@ -617,7 +655,14 @@ fn handle_prompt_key(
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 st.pending_cmd = Some((pwd, line.clone()));
             }
-            exit_prompt_mode(stdout, mode, pty_writer, b"\x1b[?2004l", line.as_bytes(), true)
+            exit_prompt_mode(
+                stdout,
+                mode,
+                pty_writer,
+                b"\x1b[?2004l",
+                line.as_bytes(),
+                true,
+            )
         }
         EditorAction::Interrupt => {
             editor.render_exit(stdout, &pwd, Some("^C"), false)?;
@@ -626,8 +671,13 @@ fn handle_prompt_key(
         EditorAction::Eof => {
             exit_prompt_mode(stdout, mode, pty_writer, b"\x1b[?2004l", &[0x04], false)
         }
-        EditorAction::ClearScreen => {
-            exit_prompt_mode(stdout, mode, pty_writer, b"\x1b[2J\x1b[H\x1b[?2004l", b"", true)
-        }
+        EditorAction::ClearScreen => exit_prompt_mode(
+            stdout,
+            mode,
+            pty_writer,
+            b"\x1b[2J\x1b[H\x1b[?2004l",
+            b"",
+            true,
+        ),
     }
 }

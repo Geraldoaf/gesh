@@ -465,6 +465,9 @@ mod tests {
             },
         );
         assert_subtree_invariants(&trie.root);
-        assert_eq!(trie.find_prefix_root("git c").unwrap().subtree_max_count(), 10);
+        assert_eq!(
+            trie.find_prefix_root("git c").unwrap().subtree_max_count(),
+            10
+        );
     }
 }

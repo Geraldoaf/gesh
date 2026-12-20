@@ -58,9 +58,15 @@ pub fn is_valid_cd_for_pwd_with_home(cmd: &str, pwd: &str, home_dir: Option<&Pat
         None => return true,
     };
 
-    // Comandos compostos (ex: `cd foo && ls`): valida apenas o argumento do `cd`
-    let target_raw = rest
+    // Comandos compostos (ex: `cd foo && ls`, `cd foo || exit 1`): valida apenas o argumento do `cd`
+    let mut target_raw = rest
         .split("&&")
+        .next()
+        .unwrap_or(rest)
+        .split("||")
+        .next()
+        .unwrap_or(rest)
+        .split('|')
         .next()
         .unwrap_or(rest)
         .split(';')
@@ -68,19 +74,39 @@ pub fn is_valid_cd_for_pwd_with_home(cmd: &str, pwd: &str, home_dir: Option<&Pat
         .unwrap_or(rest)
         .trim();
 
+    // Ignora flags iniciais de `cd` (`-L`, `-P`, `--`).
+    while let Some(after) = target_raw
+        .strip_prefix("-- ")
+        .or_else(|| target_raw.strip_prefix("-L "))
+        .or_else(|| target_raw.strip_prefix("-P "))
+    {
+        target_raw = after.trim();
+    }
+
     if target_raw.is_empty() || target_raw == "-" || target_raw == "~" {
         return true;
     }
 
-    // Remove aspas simples/duplas simples se envolverem o caminho inteiro
+    // Remove aspas simples/duplas se envolverem o caminho inteiro; se não estiver em aspas simples,
+    // desescapa espaços escapados (`Minha\ Pasta`).
+    let is_single_quoted =
+        target_raw.len() >= 2 && target_raw.starts_with('\'') && target_raw.ends_with('\'');
     let unquoted = strip_matching_quotes(target_raw);
+    let normalized = if !is_single_quoted && unquoted.contains("\\ ") {
+        std::borrow::Cow::Owned(unquoted.replace("\\ ", " "))
+    } else {
+        std::borrow::Cow::Borrowed(unquoted)
+    };
 
-    // Se contém variáveis de ambiente ($VAR) ou subshells, não descartamos
-    if unquoted.contains('$') || unquoted.contains('`') || unquoted.contains('*') {
+    // Não descarta `~user`, variáveis de ambiente ($VAR), subshells ou globs.
+    if normalized.starts_with('~') && !normalized.starts_with("~/") && normalized.as_ref() != "~" {
+        return true;
+    }
+    if normalized.contains('$') || normalized.contains('`') || normalized.contains('*') {
         return true;
     }
 
-    resolve_target_path(unquoted, pwd, home_dir).is_none_or(|p| p.is_dir())
+    resolve_target_path(normalized.as_ref(), pwd, home_dir).is_none_or(|p| p.is_dir())
 }
 
 /// Fator multiplicador de validade do caminho de destino relativo a `pwd`:
@@ -227,7 +253,10 @@ mod tests {
 
         assert_eq!(path_validity_factor("cat notes.txt", pwd, None), 1.0);
         assert_eq!(path_validity_factor("cat missing.txt", pwd, None), 0.25);
-        assert_eq!(path_validity_factor("head -n 20 missing.txt", pwd, None), 0.25);
+        assert_eq!(
+            path_validity_factor("head -n 20 missing.txt", pwd, None),
+            0.25
+        );
         assert_eq!(path_validity_factor("ls -la sub", pwd, None), 1.0);
         assert_eq!(path_validity_factor("ls -la missing", pwd, None), 0.25);
         assert_eq!(path_validity_factor("ls -la", pwd, None), 1.0);
@@ -258,8 +287,36 @@ mod tests {
                 last_exit_code: exit,
             };
             let s = compute_score(&stats, cfg.weight_exact_dir, now, &cfg);
-            let ub = compute_upper_bound(count + 2, last_used + 100, cfg.weight_exact_dir, now, &cfg);
+            let ub =
+                compute_upper_bound(count + 2, last_used + 100, cfg.weight_exact_dir, now, &cfg);
             assert!(ub >= s, "upper bound {ub} must be >= score {s}");
         }
+    }
+
+    #[test]
+    fn cd_validator_handles_escaped_spaces_flags_or_and_tilde_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let space_dir = dir.path().join("Minha Pasta");
+        std::fs::create_dir_all(&space_dir).unwrap();
+        let pwd = dir.path().to_str().unwrap();
+
+        assert!(is_valid_cd_for_pwd_with_home("cd Minha\\ Pasta", pwd, None));
+        assert!(is_valid_cd_for_pwd_with_home(
+            "cd -P Minha\\ Pasta",
+            pwd,
+            None
+        ));
+        assert!(is_valid_cd_for_pwd_with_home(
+            "cd -- Minha\\ Pasta",
+            pwd,
+            None
+        ));
+        assert!(is_valid_cd_for_pwd_with_home(
+            "cd Minha\\ Pasta || exit 1",
+            pwd,
+            None
+        ));
+        assert!(is_valid_cd_for_pwd_with_home("cd ~root", pwd, None));
+        assert!(!is_valid_cd_for_pwd_with_home("cd Nao\\ Existe", pwd, None));
     }
 }

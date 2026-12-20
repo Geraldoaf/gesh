@@ -219,9 +219,7 @@ impl PagerState {
             .max()
             .unwrap_or(0);
         let col_width = (max_w + 2).max(4);
-        let cols = (term_cols / col_width)
-            .max(1)
-            .min(self.candidates.len());
+        let cols = (term_cols / col_width).max(1).min(self.candidates.len());
         (cols, col_width)
     }
 
@@ -341,6 +339,7 @@ mod tests {
                 display: name.to_string(),
                 replacement: format!("prefix/{name}"),
                 is_dir,
+                is_command: false,
             })
             .collect()
     }
@@ -430,7 +429,10 @@ mod tests {
 
         // BackTab KeyEvent wraps cleanly
         assert_eq!(
-            pager.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), term_cols),
+            pager.handle_key(
+                KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+                term_cols
+            ),
             PagerAction::Continue
         );
         assert_eq!(pager.selected_index(), 1);
@@ -481,11 +483,13 @@ mod tests {
                     display: evil_name.to_string(),
                     replacement: evil_name.to_string(),
                     is_dir: false,
+                    is_command: false,
                 },
                 PathCandidate {
                     display: "normal.txt".to_string(),
                     replacement: "normal.txt".to_string(),
                     is_dir: false,
+                    is_command: false,
                 },
             ],
             0,

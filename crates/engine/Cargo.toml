@@ -2,11 +2,19 @@
 name = "gesh-engine"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tree-indexed command suggestion and history engine for gesh"
+categories = ["algorithms", "data-structures"]
+keywords = ["shell", "history", "suggestions", "trie", "bash"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile = "3"

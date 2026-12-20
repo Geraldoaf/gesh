@@ -1,10 +1,10 @@
-use super::*;
 use super::cli_env::run_env_cli_with;
+use super::*;
 use crate::cli_io::{write_to_safe, Out};
 use std::collections::HashMap;
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::fs;
 use tempfile::TempDir;
 
 #[test]
@@ -145,8 +145,7 @@ fn path_resolution_tilde_relative_force_and_nul_rejection() {
 
     // Inexistente falha sem --force e normaliza lexicalmente com --force
     assert!(resolve_dir_path("./missing/../ghost", &work_str, &home_str, false).is_err());
-    let r_forced =
-        resolve_dir_path("./missing/../ghost", &work_str, &home_str, true).unwrap();
+    let r_forced = resolve_dir_path("./missing/../ghost", &work_str, &home_str, true).unwrap();
     assert_eq!(r_forced, format!("{work_str}/ghost"));
 
     // Arquivo comum é rejeitado mesmo com --force
@@ -203,7 +202,10 @@ fn parse_dotenv_handles_quotes_comments_crlf_and_blocks_shell_injection() {
     );
 
     let parsed = parse_dotenv(&input).unwrap();
-    assert!(!pwn_marker.exists(), "parse_dotenv não pode executar shell!");
+    assert!(
+        !pwn_marker.exists(),
+        "parse_dotenv não pode executar shell!"
+    );
 
     let map: HashMap<_, _> = parsed.iter().cloned().collect();
     assert_eq!(map["SIMPLE"], "hello_world");
@@ -218,7 +220,10 @@ fn parse_dotenv_handles_quotes_comments_crlf_and_blocks_shell_injection() {
         format!("literal\\n$(touch {})#not_comment", pwn_marker.display())
     );
     assert_eq!(map["DOUBLE"], "line1\nline2\t\"quoted\"\\end");
-    assert_eq!(map["UNQUOTED_CMD"], format!("$(touch {})", pwn_marker.display()));
+    assert_eq!(
+        map["UNQUOTED_CMD"],
+        format!("$(touch {})", pwn_marker.display())
+    );
     assert_eq!(map["BACKTICK"], format!("`touch {}`", pwn_marker.display()));
 
     // Nomes inválidos são rejeitados
@@ -266,7 +271,10 @@ fn profile_validation_rejects_traversal_and_sets_strict_unix_perms() {
     let tmp = TempDir::new().unwrap();
     let envs_dir = tmp.path().join("envs");
     let entries = vec![
-        ("OPENAI_API_KEY".to_string(), "sk-proj1234567890abcd".to_string()),
+        (
+            "OPENAI_API_KEY".to_string(),
+            "sk-proj1234567890abcd".to_string(),
+        ),
         ("APP_ENV".to_string(), "prod".to_string()),
     ];
 
@@ -290,7 +298,10 @@ fn profile_validation_rejects_traversal_and_sets_strict_unix_perms() {
     let updated_path = save_env_profile(
         &envs_dir,
         "prod",
-        &[("APP_ENV".to_string(), "staging".to_string()), ("PORT".to_string(), "8080".to_string())],
+        &[
+            ("APP_ENV".to_string(), "staging".to_string()),
+            ("PORT".to_string(), "8080".to_string()),
+        ],
         true,
     )
     .unwrap();
@@ -299,7 +310,10 @@ fn profile_validation_rejects_traversal_and_sets_strict_unix_perms() {
     assert_eq!(
         reloaded,
         vec![
-            ("OPENAI_API_KEY".to_string(), "sk-proj1234567890abcd".to_string()),
+            (
+                "OPENAI_API_KEY".to_string(),
+                "sk-proj1234567890abcd".to_string()
+            ),
             ("APP_ENV".to_string(), "staging".to_string()),
             ("PORT".to_string(), "8080".to_string()),
         ]
@@ -330,7 +344,7 @@ fn from_nul_and_secret_masking() {
     // Mascaramento
     assert_eq!(mask_value("sk-proj-secret8f2a"), "sk-p***8f2a");
     assert_eq!(mask_value("short123"), "***");
-    assert_eq!(mask_value("123456789"), "1234***6789");
+    assert_eq!(mask_value("123456789"), "***");
 
     assert!(is_sensitive_env("OPENAI_API_KEY", "anything"));
     assert!(is_sensitive_env("TOKEN", "abc"));
@@ -349,13 +363,73 @@ fn from_nul_and_secret_masking() {
 }
 
 #[test]
+fn mask_value_masks_short_secrets_entirely() {
+    assert_eq!(mask_value(""), "***");
+    assert_eq!(mask_value("hunter2"), "***");
+    assert_eq!(mask_value("12345678901"), "***");
+    assert_eq!(mask_value("123456789012"), "1234***9012");
+}
+
+#[cfg(unix)]
+#[test]
+fn load_env_profile_refuses_symlink_and_non_regular_files() {
+    use std::os::unix::fs::symlink;
+    let tmp = TempDir::new().unwrap();
+    let envs_dir = tmp.path().join("envs");
+    save_env_profile(
+        &envs_dir,
+        "ok",
+        &[("APP_MODE".to_string(), "dev".to_string())],
+        false,
+    )
+    .unwrap();
+    let loaded = load_env_profile(&envs_dir, "ok").unwrap();
+    assert_eq!(loaded, vec![("APP_MODE".to_string(), "dev".to_string())]);
+
+    let outside = tmp.path().join("outside.env");
+    fs::write(&outside, "SECRET_VAL=123\n").unwrap();
+    symlink(&outside, envs_dir.join("sym.env")).unwrap();
+    assert!(load_env_profile(&envs_dir, "sym").is_err());
+
+    fs::create_dir_all(envs_dir.join("dir.env")).unwrap();
+    assert!(load_env_profile(&envs_dir, "dir").is_err());
+}
+
+#[test]
+fn dotenv_rejects_interpreter_code_execution_vectors() {
+    for bad in [
+        "NODE_OPTIONS=--require=evil.js\n",
+        "PYTHONPATH=/tmp/evil\n",
+        "RUBYOPT=-r/tmp/evil.rb\n",
+        "PERL5OPT=-Mevil\n",
+    ] {
+        assert!(parse_dotenv(bad).is_err(), "esperava rejeição para {bad}");
+    }
+    let ok = parse_dotenv("NODE_OPTIONS_EXTRA=1\nRUBYOPTS=2\n").unwrap();
+    assert_eq!(ok.len(), 2);
+
+    // Chave com escape ANSI deve ser sanitizada na mensagem de erro
+    let err = parse_dotenv("\x1b]52;c;Zm9v\x07BAD=1\n").unwrap_err();
+    assert!(!err.contains('\x1b'));
+    assert!(!err.contains('\x07'));
+}
+
+#[test]
 fn path_list_tags_multi_arg_add_and_dotenv_edge_cases() {
     let tmp = TempDir::new().unwrap();
     let existing_dir = tmp.path().join("ok");
     fs::create_dir_all(&existing_dir).unwrap();
     let ok_str = existing_dir.to_string_lossy().into_owned();
-    let missing_pre = tmp.path().join("missing_pre").to_string_lossy().into_owned();
-    let missing_app = tmp.path().join("missing_app").to_string_lossy().into_owned();
+    let missing_pre = tmp
+        .path()
+        .join("missing_pre")
+        .to_string_lossy()
+        .into_owned();
+    let missing_app = tmp
+        .path()
+        .join("missing_app")
+        .to_string_lossy()
+        .into_owned();
 
     let mut store = PathStore::default();
     let rep = apply_path_add(
@@ -367,8 +441,18 @@ fn path_list_tags_multi_arg_add_and_dotenv_edge_cases() {
             ..Default::default()
         },
     );
-    assert_eq!(rep.new_path_entries, vec![missing_pre.clone(), "/tmp/second".to_string(), ok_str.clone()]);
-    assert_eq!(store.prepend, vec![missing_pre.clone(), "/tmp/second".to_string()]);
+    assert_eq!(
+        rep.new_path_entries,
+        vec![
+            missing_pre.clone(),
+            "/tmp/second".to_string(),
+            ok_str.clone()
+        ]
+    );
+    assert_eq!(
+        store.prepend,
+        vec![missing_pre.clone(), "/tmp/second".to_string()]
+    );
     store.append.push(missing_app.clone());
 
     let list_txt = format_path_list(&store, &[missing_pre.clone(), ok_str.clone()]);
@@ -377,7 +461,8 @@ fn path_list_tags_multi_arg_add_and_dotenv_edge_cases() {
     assert!(list_txt.contains("[persist:append] [ausente]"));
 
     // export_dir não deve ser interpretado como prefixo `export `
-    let edge_env = "export_dir=/tmp/exports\nEMPTY_D=\"\"\nEMPTY_S=''\nMULTI=\"a\nb\"\nDUP=1\nDUP=2\n";
+    let edge_env =
+        "export_dir=/tmp/exports\nEMPTY_D=\"\"\nEMPTY_S=''\nMULTI=\"a\nb\"\nDUP=1\nDUP=2\n";
     let parsed = parse_dotenv(edge_env).unwrap();
     assert_eq!(
         parsed,
@@ -478,7 +563,14 @@ fn dotenv_key_denylist_blocks_dangerous_keys_case_insensitively() {
         );
     }
 
-    for safe in ["APP_NAME", "MY_PATH", "PATH_EXTRA", "ENV_NAME", "export_dir", "GESH"] {
+    for safe in [
+        "APP_NAME",
+        "MY_PATH",
+        "PATH_EXTRA",
+        "ENV_NAME",
+        "export_dir",
+        "GESH",
+    ] {
         assert!(
             is_safe_dotenv_key(safe),
             "Chave segura '{safe}' deveria ser permitida"
@@ -528,8 +620,16 @@ fn save_path_store_sets_0600_and_rejects_symlink_parent() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir_mode = fs::symlink_metadata(&store_dir).unwrap().permissions().mode() & 0o777;
-        let file_mode = fs::symlink_metadata(&toml_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = fs::symlink_metadata(&store_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = fs::symlink_metadata(&toml_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700, "diretório pai deve ter modo 0700");
         assert_eq!(file_mode, 0o600, "paths.toml deve ter modo 0600");
 
@@ -539,8 +639,8 @@ fn save_path_store_sets_0600_and_rejects_symlink_parent() {
         symlink(&real_dir, &link_dir).unwrap();
 
         assert!(ensure_envs_dir(&link_dir).is_err());
-        let err = atomic_write_bytes(&link_dir.join("secret.env"), b"A=1\n", Some(0o600))
-            .unwrap_err();
+        let err =
+            atomic_write_bytes(&link_dir.join("secret.env"), b"A=1\n", Some(0o600)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }
@@ -618,9 +718,7 @@ fn env_cli_supports_end_of_flags_and_distinguishes_usage_errors() {
     fs::write(&dotenv_path, "APP_ENV=prod\nAPI_KEY=sk-proj12345678\n").unwrap();
     let dotenv_str = dotenv_path.to_string_lossy().into_owned();
 
-    let svec = |items: &[&str]| -> Vec<String> {
-        items.iter().map(|s| (*s).to_string()).collect()
-    };
+    let svec = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).to_string()).collect() };
 
     // save with `--` before profile name
     let mut out = Vec::new();
@@ -676,21 +774,16 @@ fn env_cli_supports_end_of_flags_and_distinguishes_usage_errors() {
     // use `-- -bad` -> profile validation error, not unknown flag
     let mut out = Vec::new();
     let mut target = Out(Some(&mut out));
-    let err = run_env_cli_with(
-        &svec(&["use", "--", "-bad"]),
-        &envs_dir,
-        None,
-        &mut target,
-    )
-    .unwrap_err();
+    let err =
+        run_env_cli_with(&svec(&["use", "--", "-bad"]), &envs_dir, None, &mut target).unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("Nome de perfil inválido"));
 
     // use missing -> Runtime error (exit 1)
     let mut out = Vec::new();
     let mut target = Out(Some(&mut out));
-    let err = run_env_cli_with(&svec(&["use", "nonexistent"]), &envs_dir, None, &mut target)
-        .unwrap_err();
+    let err =
+        run_env_cli_with(&svec(&["use", "nonexistent"]), &envs_dir, None, &mut target).unwrap_err();
     assert_eq!(err.exit_code(), 1);
 
     // rm `-- prod2`
@@ -702,8 +795,8 @@ fn env_cli_supports_end_of_flags_and_distinguishes_usage_errors() {
     // rm `-- -bad` -> profile validation, not unknown flag
     let mut out = Vec::new();
     let mut target = Out(Some(&mut out));
-    let err = run_env_cli_with(&svec(&["rm", "--", "-bad"]), &envs_dir, None, &mut target)
-        .unwrap_err();
+    let err =
+        run_env_cli_with(&svec(&["rm", "--", "-bad"]), &envs_dir, None, &mut target).unwrap_err();
     assert_eq!(err.exit_code(), 2);
     assert!(err.to_string().contains("Nome de perfil inválido"));
 

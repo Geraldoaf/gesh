@@ -1,10 +1,11 @@
-use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::fxhash::FxHashSet;
 use crate::interner::{CmdId, CommandInterner};
+use std::collections::BTreeMap;
 
 /// Inverted token index for fallback fuzzy matching when prefix trie search returns `< max_results`.
 #[derive(Debug, Default, Clone)]
 pub struct FuzzyIndex {
-    index: FxHashMap<Box<str>, Vec<CmdId>>,
+    index: BTreeMap<Box<str>, Vec<CmdId>>,
     indexed_ids: Vec<bool>,
     scratch_lower: String,
 }
@@ -67,11 +68,17 @@ impl FuzzyIndex {
         for qt in &q_tokens {
             let mut buckets: Vec<&[CmdId]> = Vec::new();
             let mut total = 0usize;
-            for (tok, ids) in &self.index {
-                if tok.starts_with(qt.as_str()) {
-                    total += ids.len();
-                    buckets.push(ids.as_slice());
+            // Prefix range scan: BTreeMap keys are sorted, so every key starting
+            // with `qt` is contiguous beginning at the first key >= `qt`.
+            for (tok, ids) in self.index.range::<str, _>((
+                std::ops::Bound::Included(qt.as_str()),
+                std::ops::Bound::Unbounded,
+            )) {
+                if !tok.starts_with(qt.as_str()) {
+                    break;
                 }
+                total += ids.len();
+                buckets.push(ids.as_slice());
             }
             if total == 0 {
                 return Vec::new();
@@ -82,10 +89,8 @@ impl FuzzyIndex {
             }
         }
 
-        let mut visited_candidates = FxHashSet::with_capacity_and_hasher(
-            min_total.min(1024),
-            Default::default(),
-        );
+        let mut visited_candidates =
+            FxHashSet::with_capacity_and_hasher(min_total.min(1024), Default::default());
         let mut cmd_tokens_buf: Vec<String> = Vec::with_capacity(16);
         let mut matches = Vec::new();
 
@@ -224,7 +229,10 @@ mod tests {
         let res = fuzzy.search("cd ble", &interner, &seen);
         let cd_ble = res.iter().find(|(id, _, _)| *id == id1).unwrap();
         let reversed = res.iter().find(|(id, _, _)| *id == id3).unwrap();
-        assert!(cd_ble.2 > reversed.2, "in-order match should get higher bonus");
+        assert!(
+            cd_ble.2 > reversed.2,
+            "in-order match should get higher bonus"
+        );
         assert!(!res.iter().any(|(id, _, _)| *id == id2));
 
         let res2 = fuzzy.search("cargo eng", &interner, &seen);

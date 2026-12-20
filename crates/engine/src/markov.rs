@@ -18,7 +18,12 @@ impl MarkovTable {
 
     /// Records a transition `prev_id -> next_id` in both global and `pwd`-scoped tables.
     pub fn record(&mut self, pwd: &str, prev_id: CmdId, next_id: CmdId, ts: u64, exit_code: i32) {
-        Self::upsert_record(self.global.entry(prev_id).or_default(), next_id, ts, exit_code);
+        Self::upsert_record(
+            self.global.entry(prev_id).or_default(),
+            next_id,
+            ts,
+            exit_code,
+        );
         if !pwd.is_empty() {
             let dir_map = if let Some(m) = self.by_dir.get_mut(pwd) {
                 m
@@ -64,9 +69,15 @@ impl MarkovTable {
         interner: &'a CommandInterner,
     ) -> Vec<(CmdId, CommandStats, &'a str, bool)> {
         let mut out = Vec::new();
-        self.for_each_match(pwd, prev_id, prefix_filter, interner, |id, stats, cmd, is_dir| {
-            out.push((id, stats, cmd, is_dir));
-        });
+        self.for_each_match(
+            pwd,
+            prev_id,
+            prefix_filter,
+            interner,
+            |id, stats, cmd, is_dir| {
+                out.push((id, stats, cmd, is_dir));
+            },
+        );
         out
     }
 
@@ -137,10 +148,7 @@ impl MarkovTable {
     }
 
     /// Visits each non-empty directory Markov group `(pwd, entries)`.
-    pub(crate) fn for_each_dir_group<'a>(
-        &'a self,
-        mut f: impl FnMut(&'a str, &'a TransitionMap),
-    ) {
+    pub(crate) fn for_each_dir_group<'a>(&'a self, mut f: impl FnMut(&'a str, &'a TransitionMap)) {
         for (pwd, dir_map) in &self.by_dir {
             if !dir_map.is_empty() {
                 f(pwd, dir_map);
@@ -166,7 +174,11 @@ impl MarkovTable {
     fn upsert_stats(list: &mut Vec<(CmdId, CommandStats)>, next_id: CmdId, stats: CommandStats) {
         for (id, existing) in list.iter_mut() {
             if *id == next_id {
-                *existing = stats;
+                existing.count = existing.count.saturating_add(stats.count);
+                if stats.last_used >= existing.last_used {
+                    existing.last_used = stats.last_used;
+                    existing.last_exit_code = stats.last_exit_code;
+                }
                 return;
             }
         }
@@ -197,8 +209,12 @@ mod tests {
         assert_eq!(markov.dir_transition_count(), 3);
 
         let hits_a = markov.query("/proj/a", add, "git ", &interner);
-        assert!(hits_a.iter().any(|&(id, s, _, is_dir)| id == commit && s.count == 2 && is_dir));
-        assert!(hits_a.iter().any(|&(id, _, _, is_dir)| id == status && !is_dir));
+        assert!(hits_a
+            .iter()
+            .any(|&(id, s, _, is_dir)| id == commit && s.count == 2 && is_dir));
+        assert!(hits_a
+            .iter()
+            .any(|&(id, _, _, is_dir)| id == status && !is_dir));
         assert!(!hits_a.iter().any(|&(id, _, _, _)| id == cargo));
     }
 }

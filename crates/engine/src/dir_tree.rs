@@ -100,6 +100,13 @@ impl DirTree {
     /// Resolve em O(1) via `by_path` quando `pwd` já existe na árvore; caso contrário,
     /// percorre os componentes para preservar exatamente `parent()` e `for_each_sibling()`.
     pub(crate) fn resolve_context(&self, pwd: &str) -> DirContext<'_> {
+        if pwd.is_empty() {
+            return DirContext {
+                nodes: &self.nodes,
+                exact_idx: None,
+                parent_idx: None,
+            };
+        }
         let mut norm_buf = String::new();
         let norm = normalize_pwd(pwd, &mut norm_buf);
 
@@ -113,7 +120,7 @@ impl DirTree {
 
         let mut parent_idx: Option<usize> = None;
         let mut cur_idx: Option<usize> = Some(0);
-        for comp in Path::new(pwd).components() {
+        for comp in Path::new(norm).components() {
             if let Component::Normal(os) = comp {
                 if let Some(seg) = os.to_str() {
                     parent_idx = cur_idx;
@@ -222,7 +229,7 @@ impl DirTree {
         let mut cur_idx = 0usize;
         let mut path_buf = String::from("/");
 
-        for comp in Path::new(pwd).components() {
+        for comp in Path::new(norm).components() {
             if let Component::Normal(os) = comp {
                 if let Some(seg) = os.to_str() {
                     if path_buf.len() > 1 {
@@ -294,11 +301,7 @@ impl DirTree {
     }
 
     /// Busca exata de estatísticas para `(cmd, id)` em uma trie específica.
-    pub(crate) fn find_trie_stats(
-        trie: &RadixTrie,
-        cmd: &str,
-        id: CmdId,
-    ) -> Option<CommandStats> {
+    pub(crate) fn find_trie_stats(trie: &RadixTrie, cmd: &str, id: CmdId) -> Option<CommandStats> {
         let node = trie.find_prefix_root(cmd)?;
         let (eid, stats) = node.entry()?;
         if eid == id {
@@ -388,6 +391,17 @@ fn is_already_normalized(pwd: &str) -> bool {
         && !pwd.ends_with("/..")
 }
 
+/// Forma canônica de `pwd` usada por todos os índices em memória
+/// (`DirTree`, `MarkovTable::by_dir` e o cache do `StackIndex`).
+/// Entrada vazia permanece vazia (escopo global-only).
+pub(crate) fn canonical_pwd<'a>(pwd: &'a str, scratch: &'a mut String) -> &'a str {
+    if pwd.is_empty() {
+        ""
+    } else {
+        normalize_pwd(pwd, scratch)
+    }
+}
+
 fn normalize_pwd<'a>(pwd: &'a str, scratch: &'a mut String) -> &'a str {
     if is_already_normalized(pwd) {
         return pwd;
@@ -395,13 +409,25 @@ fn normalize_pwd<'a>(pwd: &'a str, scratch: &'a mut String) -> &'a str {
     scratch.clear();
     scratch.push('/');
     for comp in Path::new(pwd).components() {
-        if let Component::Normal(os) = comp {
-            if let Some(seg) = os.to_str() {
-                if scratch.len() > 1 {
-                    scratch.push('/');
+        match comp {
+            Component::Normal(os) => {
+                if let Some(seg) = os.to_str() {
+                    if scratch.len() > 1 {
+                        scratch.push('/');
+                    }
+                    scratch.push_str(seg);
                 }
-                scratch.push_str(seg);
             }
+            Component::ParentDir if scratch.len() > 1 => {
+                if let Some(pos) = scratch.rfind('/') {
+                    if pos == 0 {
+                        scratch.truncate(1);
+                    } else {
+                        scratch.truncate(pos);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     scratch.as_str()

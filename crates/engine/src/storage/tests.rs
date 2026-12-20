@@ -1,10 +1,13 @@
-use super::*;
-use std::fs::OpenOptions;
-use crate::radix::CommandStats;
 use super::snapshot::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION};
+use super::*;
 use crate::fs_util::ensure_private_dir;
+use crate::radix::CommandStats;
+use std::fs::OpenOptions;
 
-type TreeState = (Vec<(String, CommandStats)>, Vec<(String, String, CommandStats)>);
+type TreeState = (
+    Vec<(String, CommandStats)>,
+    Vec<(String, String, CommandStats)>,
+);
 
 fn collect_tree_state(tree: &DirTree) -> TreeState {
     let mut globals = Vec::new();
@@ -12,9 +15,7 @@ fn collect_tree_state(tree: &DirTree) -> TreeState {
     globals.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut dirs = Vec::new();
-    tree.for_each_dir_entry(|pwd, cmd, stats| {
-        dirs.push((pwd.to_string(), cmd.to_string(), stats))
-    });
+    tree.for_each_dir_entry(|pwd, cmd, stats| dirs.push((pwd.to_string(), cmd.to_string(), stats)));
     dirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     (globals, dirs)
 }
@@ -145,7 +146,10 @@ fn snapshot_v3_plus_wal_tail_matches_full_wal_replay() {
         .load_into_full(&mut wal_tree, &mut wal_markov)
         .unwrap();
 
-    assert_eq!(collect_tree_state(&snap_tree), collect_tree_state(&wal_tree));
+    assert_eq!(
+        collect_tree_state(&snap_tree),
+        collect_tree_state(&wal_tree)
+    );
     assert_eq!(
         snap_markov.global_transition_count(),
         wal_markov.global_transition_count()
@@ -195,7 +199,10 @@ fn v2_and_corrupt_snapshots_fall_back_to_full_wal() {
     let mut loaded_v2 = DirTree::new();
     let mut loaded_m_v2 = MarkovTable::new();
     let mut s0 = Storage::new(db_path.clone());
-    assert_eq!(s0.load_into_full(&mut loaded_v2, &mut loaded_m_v2).unwrap(), 5);
+    assert_eq!(
+        s0.load_into_full(&mut loaded_v2, &mut loaded_m_v2).unwrap(),
+        5
+    );
     assert_eq!(collect_tree_state(&loaded_v2), collect_tree_state(&tree));
     assert_eq!(loaded_m_v2.global_transition_count(), 4);
 
@@ -277,7 +284,10 @@ fn prepared_snapshot_writes_atomically_and_reloads() {
         };
         tree.record(&ev.pwd, &cmd, ev.ts, ev.exit);
         storage.append(&ev).unwrap();
-        if let Some(p) = storage.prepare_auto_compact_v3(&tree, Some(&markov)).unwrap() {
+        if let Some(p) = storage
+            .prepare_auto_compact_v4(&tree, Some(&markov))
+            .unwrap()
+        {
             prepared = Some(p);
             break;
         }
@@ -364,7 +374,9 @@ fn zsh_and_fish_importers_parse_and_scrub_secrets() {
     .unwrap();
 
     let mut storage = Storage::new(db_path.clone());
-    let zsh_n = storage.import_zsh_history(&zsh_path, 1_750_000_000, true).unwrap();
+    let zsh_n = storage
+        .import_zsh_history(&zsh_path, 1_750_000_000, true)
+        .unwrap();
     assert_eq!(zsh_n, 2);
 
     let fish_n = storage
@@ -379,7 +391,9 @@ fn zsh_and_fish_importers_parse_and_scrub_secrets() {
     let mut cmds = Vec::new();
     tree.for_each_global(|cmd, stats| cmds.push((cmd.to_string(), stats)));
     assert_eq!(cmds.len(), 4);
-    assert!(cmds.iter().any(|(c, s)| c == "cargo test" && s.last_used == 1_700_000_100));
+    assert!(cmds
+        .iter()
+        .any(|(c, s)| c == "cargo test" && s.last_used == 1_700_000_100));
     assert!(cmds.iter().any(|(c, _)| c == "plain_command --flag"));
     assert!(cmds
         .iter()
@@ -421,7 +435,13 @@ fn reload_tail_consumes_only_complete_lines() {
     let mut replayed = Vec::new();
     let count1 = reader_storage
         .reload_tail(|pwd, prev, cmd, ts, exit| {
-            replayed.push((pwd.to_string(), prev.map(str::to_string), cmd.to_string(), ts, exit));
+            replayed.push((
+                pwd.to_string(),
+                prev.map(str::to_string),
+                cmd.to_string(),
+                ts,
+                exit,
+            ));
         })
         .unwrap();
     assert_eq!(count1, 1);
@@ -434,7 +454,13 @@ fn reload_tail_consumes_only_complete_lines() {
 
     let count2 = reader_storage
         .reload_tail(|pwd, prev, cmd, ts, exit| {
-            replayed.push((pwd.to_string(), prev.map(str::to_string), cmd.to_string(), ts, exit));
+            replayed.push((
+                pwd.to_string(),
+                prev.map(str::to_string),
+                cmd.to_string(),
+                ts,
+                exit,
+            ));
         })
         .unwrap();
     assert_eq!(count2, 1);
@@ -471,7 +497,7 @@ fn ensure_private_dir_rejects_symlink_target() {
 #[cfg(unix)]
 #[test]
 fn open_private_append_rejects_symlink_target_without_chmod() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{symlink, PermissionsExt};
 
     let dir = tempfile::tempdir().unwrap();
     let external = dir.path().join("external_file");
@@ -544,4 +570,145 @@ fn check_wal_replaced_detects_rewrite_shrink_and_delete() {
     f.set_len(1).unwrap();
     drop(f);
     assert!(reader.check_wal_replaced().unwrap());
+}
+
+#[test]
+fn snapshot_roundtrip_preserves_markov_last_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("events.jsonl");
+    let mut storage = Storage::new(db_path.clone());
+    let mut tree = DirTree::new();
+    let mut markov = MarkovTable::new();
+
+    let ev = HistoryEvent {
+        ts: 1000,
+        pwd: "/proj".to_string(),
+        cmd: "cargo test".to_string(),
+        exit: 1,
+        prev: Some("git status".to_string()),
+    };
+    storage.append(&ev).unwrap();
+    let next_id = tree.record_with_id("/proj", "cargo test", 1000, 1);
+    let prev_id = tree.interner_mut().intern("git status");
+    markov.record("/proj", prev_id, next_id, 1000, 1);
+    storage.compact_full(&tree, Some(&markov)).unwrap();
+
+    let mut storage2 = Storage::new(db_path);
+    let mut tree2 = DirTree::new();
+    let mut markov2 = MarkovTable::new();
+    storage2.load_into_full(&mut tree2, &mut markov2).unwrap();
+
+    let mut found_exit_1 = false;
+    markov2.for_each_global(|_, _, stats| {
+        if stats.last_exit_code == 1 {
+            found_exit_1 = true;
+        }
+    });
+    assert!(found_exit_1);
+}
+
+#[test]
+fn snapshot_bitflip_is_rejected_by_crc_and_replayed_from_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("events.jsonl");
+    let snap_path = dir.path().join("snapshot.bin");
+    let mut storage = Storage::new(db_path.clone());
+    let mut tree = DirTree::new();
+    let markov = MarkovTable::new();
+
+    let ev = HistoryEvent {
+        ts: 100,
+        pwd: "/proj".to_string(),
+        cmd: "echo hello".to_string(),
+        exit: 0,
+        prev: None,
+    };
+    storage.append(&ev).unwrap();
+    tree.record_with_id("/proj", "echo hello", 100, 0);
+    storage.compact_full(&tree, Some(&markov)).unwrap();
+
+    let mut bytes = fs::read(&snap_path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x01;
+    fs::write(&snap_path, &bytes).unwrap();
+
+    let mut storage2 = Storage::new(db_path);
+    let mut tree2 = DirTree::new();
+    let mut markov2 = MarkovTable::new();
+    let loaded = storage2.load_into_full(&mut tree2, &mut markov2).unwrap();
+    assert_eq!(loaded, 1);
+    assert_eq!(tree2.global_len(), 1);
+}
+
+#[test]
+fn corrupt_wal_lines_counted_and_valid_events_preserved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("events.jsonl");
+    fs::write(
+        &db_path,
+        concat!(
+            "{\"ts\":1,\"pwd\":\"/a\",\"cmd\":\"echo 1\",\"exit\":0}\n",
+            "{corrupt line 1\n",
+            "{\"ts\":2,\"pwd\":\"/a\",\"cmd\":\"echo 2\",\"exit\":0}\n",
+            "not json at all\n",
+        ),
+    )
+    .unwrap();
+
+    let mut storage = Storage::new(db_path.clone());
+    let mut tree = DirTree::new();
+    assert_eq!(storage.load_into(&mut tree).unwrap(), 2);
+    assert_eq!(storage.discarded_wal_lines(), 2);
+
+    let mut f = OpenOptions::new().append(true).open(&db_path).unwrap();
+    writeln!(f, "{{broken tail").unwrap();
+    drop(f);
+    assert_eq!(storage.reload_tail(|_, _, _, _, _| {}).unwrap(), 0);
+    assert_eq!(storage.discarded_wal_lines(), 3);
+}
+
+#[test]
+fn prepare_auto_compact_keeps_delta_until_write_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("events.jsonl");
+    let mut storage = Storage::new(db_path);
+    let mut tree = DirTree::new();
+    let markov = MarkovTable::new();
+
+    let payload = "x".repeat(200);
+    for i in 0..1500u64 {
+        let cmd = format!("echo {payload} {i}");
+        let ev = HistoryEvent {
+            ts: i,
+            pwd: "/p".to_string(),
+            cmd: cmd.clone(),
+            exit: 0,
+            prev: None,
+        };
+        storage.append(&ev).unwrap();
+        tree.record_with_id("/p", &cmd, i, 0);
+    }
+
+    let snap1 = storage
+        .prepare_auto_compact_v4(&tree, Some(&markov))
+        .unwrap()
+        .expect("should prepare snapshot above threshold");
+    // Enquanto pendente, não re-serializa
+    assert!(storage
+        .prepare_auto_compact_v4(&tree, Some(&markov))
+        .unwrap()
+        .is_none());
+    // Se abortar, volta a preparar
+    storage.abort_pending_snapshot();
+    let snap2 = storage
+        .prepare_auto_compact_v4(&tree, Some(&markov))
+        .unwrap()
+        .expect("should re-prepare after abort");
+    assert_eq!(snap1.wal_offset, snap2.wal_offset);
+    write_prepared_snapshot(&snap2).unwrap();
+    storage.confirm_prepared_snapshot(&snap2);
+    assert!(storage
+        .prepare_auto_compact_v4(&tree, Some(&markov))
+        .unwrap()
+        .is_none());
 }

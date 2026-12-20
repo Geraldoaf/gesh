@@ -1,40 +1,38 @@
-use crate::cli_io::{posix_single_quote, sanitize_terminal_text};
 use super::dotenv::{is_safe_dotenv_key, is_valid_env_key};
-use gesh_engine::scrub::{contains_secret, looks_like_credential_url, looks_like_jwt};
+use crate::cli_io::{posix_single_quote, sanitize_terminal_text};
+use gesh_engine::scrub::{
+    contains_secret, is_secret_name, looks_like_credential_url, looks_like_jwt,
+};
 
 /// Verifica se uma entrada `(key, value)` contém um provável segredo para fins de mascaramento.
 pub fn is_sensitive_env(key: &str, value: &str) -> bool {
     let upper = key.to_ascii_uppercase();
-    const SENSITIVE_SUFFIXES: &[&str] = &[
-        "_KEY",
-        "_TOKEN",
-        "_SECRET",
-        "_PASSWORD",
-        "_PASSWD",
-        "_AUTH",
-        "_CREDENTIAL",
-    ];
-    const SENSITIVE_EXACT: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH"];
     const SENSITIVE_PREFIXES: &[&str] = &[
         "sk-",
         "ghp_",
         "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
         "github_pat_",
         "AKIA",
         "glpat-",
         "xoxb-",
         "xoxp-",
         "npm_",
+        "hf_",
+        "pypi-",
     ];
 
-    if SENSITIVE_EXACT.iter().any(|&exact| upper == exact)
-        || SENSITIVE_SUFFIXES.iter().any(|&suf| upper.ends_with(suf))
-    {
+    if is_secret_name(key) || upper == "AUTH" || upper.ends_with("_AUTH") {
         return true;
     }
 
     let trimmed = value.trim();
-    if SENSITIVE_PREFIXES.iter().any(|&pref| trimmed.starts_with(pref)) {
+    if SENSITIVE_PREFIXES
+        .iter()
+        .any(|&pref| trimmed.starts_with(pref))
+    {
         return true;
     }
     if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
@@ -47,9 +45,11 @@ pub fn is_sensitive_env(key: &str, value: &str) -> bool {
     contains_secret(trimmed)
 }
 
-/// Mascara um valor sensível preservando no máximo os 4 primeiros e 4 últimos caracteres (`sk-p***8f2a`), ou `***` se `<= 8` chars.
+/// Mascara um valor sensível: `***` integralmente quando o valor tem menos de 12
+/// caracteres; a partir daí, preserva no máximo os 4 primeiros e 4 últimos
+/// caracteres (`sk-p***8f2a`).
 pub fn mask_value(val: &str) -> String {
-    if val.chars().count() <= 12 {
+    if val.chars().count() < 12 {
         return "***".to_string();
     }
     let prefix_end = val.char_indices().nth(4).map_or(val.len(), |(i, _)| i);

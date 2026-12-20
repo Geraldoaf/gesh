@@ -211,12 +211,7 @@ fn private_temp_rcfile_has_strict_perms_unique_names_and_raii_cleanup() {
 
     // Verify fallback directory priority
     assert_eq!(
-        pick_runtime_rc_dir_from(
-            Some("/run/u1000"),
-            Some("/data"),
-            Some("/home/u"),
-            1000
-        ),
+        pick_runtime_rc_dir_from(Some("/run/u1000"), Some("/data"), Some("/home/u"), 1000),
         PathBuf::from("/run/u1000/gesh")
     );
     assert_eq!(
@@ -301,12 +296,7 @@ fn background_compaction_channel_writes_prepared_snapshot_roundtrip() {
 
     // Seed both an exact command and a Markov transition before triggering compaction.
     assert!(engine
-        .record_with_prev_deferred_compact(
-            "/tmp/proj",
-            None,
-            "cargo test --workspace --locked",
-            0,
-        )
+        .record_with_prev_deferred_compact("/tmp/proj", None, "cargo test --workspace --locked", 0,)
         .is_none());
     assert!(engine
         .record_with_prev_deferred_compact(
@@ -321,9 +311,7 @@ fn background_compaction_channel_writes_prepared_snapshot_roundtrip() {
     let mut compacted = false;
     for i in 0..4000 {
         let cmd = format!("echo filler_{i}_{pad}");
-        if let Some(snap) =
-            engine.record_with_prev_deferred_compact("/tmp/filler", None, &cmd, 0)
-        {
+        if let Some(snap) = engine.record_with_prev_deferred_compact("/tmp/filler", None, &cmd, 0) {
             tx.send(snap).unwrap();
             compacted = true;
             break;
@@ -352,8 +340,7 @@ fn background_compaction_channel_writes_prepared_snapshot_roundtrip() {
             .any(|s| s.command == "cargo test --workspace --locked"),
         "expected exact suggestion to survive prepared snapshot roundtrip"
     );
-    let markov =
-        reopened.suggest_with_prev("/tmp/proj", Some("git checkout main"), "cargo c", 5);
+    let markov = reopened.suggest_with_prev("/tmp/proj", Some("git checkout main"), "cargo c", 5);
     assert!(
         markov.iter().any(|s| {
             s.command == "cargo clippy --all-targets"
@@ -510,8 +497,6 @@ fn generate_osc_token_and_temp_rcfile_with_token() {
 
 #[test]
 fn encode_key_for_pty_handles_ctrl_ascii_and_rejects_non_ascii_ctrl() {
-    
-
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
     let bytes = |k| encode_key_for_pty(k).map(|(b, l)| b[..l].to_vec());
 

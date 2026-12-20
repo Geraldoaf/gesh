@@ -64,7 +64,6 @@ pub struct GcReport {
     pub after_bytes: u64,
 }
 
-
 /// Uma sugestão ranqueada retornada pelo motor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Suggestion {
@@ -74,7 +73,6 @@ pub struct Suggestion {
     pub last_used: u64,
     pub source: SuggestionSource,
 }
-
 
 /// Motor principal de sugestões em árvore (DirTree + RadixTrie + Stack + Markov + Fuzzy + Frecency).
 pub struct Engine {
@@ -139,7 +137,6 @@ impl Engine {
     pub fn global_command_count(&self) -> usize {
         self.tree.global_len()
     }
-
 }
 
 fn detect_home_dir() -> Option<PathBuf> {
@@ -167,4 +164,3 @@ pub fn unix_now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
-

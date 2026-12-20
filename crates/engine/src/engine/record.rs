@@ -1,5 +1,5 @@
 use super::{unix_now, Engine, ForgetReport, GcReport};
-use crate::dir_tree::DirTree;
+use crate::dir_tree::{canonical_pwd, DirTree};
 use crate::fuzzy::FuzzyIndex;
 use crate::fxhash::FxHashSet;
 use crate::markov::MarkovTable;
@@ -76,24 +76,32 @@ impl Engine {
         defer_compact: bool,
     ) -> std::io::Result<Option<PreparedSnapshot>> {
         let trimmed = cmd.trim();
-        if trimmed.chars().count() < self.config.min_command_len {
-            return Ok(None);
-        }
-        // Comandos iniciados com espaço (convenção `ignorespace` do Bash) não são gravados
-        if cmd.starts_with(' ') {
-            return Ok(None);
-        }
-        if self.config.scrub_secrets && contains_secret(trimmed) {
+        if !passes_record_filters(
+            cmd,
+            trimmed,
+            self.config.min_command_len,
+            self.config.scrub_secrets,
+        ) {
             return Ok(None);
         }
 
-        let clean_prev = prev_cmd
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !(self.config.scrub_secrets && contains_secret(p)));
+        let clean_prev = prev_cmd.and_then(|p| {
+            let p_trimmed = p.trim();
+            passes_record_filters(
+                p,
+                p_trimmed,
+                self.config.min_command_len,
+                self.config.scrub_secrets,
+            )
+            .then_some(p_trimmed)
+        });
 
         if let Some(storage) = &mut self.storage {
             if storage.check_wal_replaced()? {
                 self.reload_from_storage()?;
+            } else {
+                // Evita pular eventos concorrentes anexados por outro processo antes do nosso fstat pós-append.
+                let _ = self.reload_tail();
             }
         }
 
@@ -133,7 +141,7 @@ impl Engine {
 
         if defer_compact {
             Ok(storage
-                .prepare_auto_compact_v3(&self.tree, Some(&self.markov))
+                .prepare_auto_compact_v4(&self.tree, Some(&self.markov))
                 .ok()
                 .flatten())
         } else {
@@ -168,6 +176,7 @@ impl Engine {
         };
 
         let scrub = config.scrub_secrets;
+        let min_len = config.min_command_len;
         let home_ref = home_dir.as_deref();
         let fuzzy_opt = fuzzy.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut();
         let stack_opt = stack.get_mut().unwrap_or_else(|e| e.into_inner()).as_mut();
@@ -178,12 +187,13 @@ impl Engine {
 
         storage.reload_tail(|pwd, prev, cmd, ts, exit| {
             let trimmed = cmd.trim();
-            if trimmed.is_empty() || (scrub && contains_secret(trimmed)) {
+            if !passes_record_filters(cmd, trimmed, min_len, scrub) {
                 return;
             }
-            let clean_prev = prev
-                .map(str::trim)
-                .filter(|p| !p.is_empty() && !(scrub && contains_secret(p)));
+            let clean_prev = prev.and_then(|p| {
+                let p_trimmed = p.trim();
+                passes_record_filters(p, p_trimmed, min_len, scrub).then_some(p_trimmed)
+            });
 
             apply_event_in_memory(
                 tree,
@@ -200,13 +210,39 @@ impl Engine {
         })
     }
 
-    /// Compacta o estado atual em disco gravando um snapshot binário v3 (`snapshot.bin`).
+    /// Compacta o estado atual em disco gravando um snapshot binário v4 (`snapshot.bin`).
     pub fn compact(&mut self) -> std::io::Result<()> {
+        if let Some(storage) = &mut self.storage {
+            if storage.check_wal_replaced()? {
+                self.reload_from_storage()?;
+            }
+        }
         if let Some(storage) = &mut self.storage {
             storage.compact_full(&self.tree, Some(&self.markov))
         } else {
             Ok(())
         }
+    }
+
+    /// Confirma que um snapshot preparado em background foi gravado com sucesso.
+    pub fn confirm_snapshot_written(&mut self, snap: &PreparedSnapshot) {
+        if let Some(storage) = &mut self.storage {
+            storage.confirm_prepared_snapshot(snap);
+        }
+    }
+
+    /// Limpa o marcador de snapshot pendente caso a gravação em background falhe ou seja descartada.
+    pub fn abort_pending_snapshot(&mut self) {
+        if let Some(storage) = &mut self.storage {
+            storage.abort_pending_snapshot();
+        }
+    }
+
+    /// Total acumulado de linhas JSON corrompidas ignoradas no WAL nesta sessão.
+    pub fn discarded_wal_lines(&self) -> u64 {
+        self.storage
+            .as_ref()
+            .map_or(0, crate::storage::Storage::discarded_wal_lines)
     }
 
     /// Remove seletivamente comandos do histórico (e do WAL/snapshot em disco quando `!dry_run`).
@@ -478,6 +514,8 @@ fn apply_event_in_memory(
     ts: u64,
     exit_code: i32,
 ) {
+    let mut pwd_buf = String::new();
+    let pwd = canonical_pwd(pwd, &mut pwd_buf);
     let next_id = if pwd.is_empty() {
         tree.record_global_only_with_id(cmd, ts, exit_code)
     } else {
@@ -496,3 +534,24 @@ fn apply_event_in_memory(
     }
 }
 
+/// Filtros aplicados na gravação local (`record`) e reaplicados na releitura de cauda
+/// (`reload_tail`): convenção `ignorespace` do Bash, comprimento mínimo em caracteres
+/// e scrubbing de segredos.
+#[inline]
+pub(super) fn passes_record_filters(
+    raw_cmd: &str,
+    trimmed: &str,
+    min_command_len: usize,
+    scrub_secrets: bool,
+) -> bool {
+    if raw_cmd.starts_with(' ') {
+        return false;
+    }
+    if trimmed.chars().count() < min_command_len {
+        return false;
+    }
+    if scrub_secrets && contains_secret(trimmed) {
+        return false;
+    }
+    true
+}

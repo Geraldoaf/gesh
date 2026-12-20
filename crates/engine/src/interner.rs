@@ -27,6 +27,8 @@ const EMPTY_SLOT: u32 = u32::MAX;
 #[derive(Debug, Clone)]
 pub struct CommandInterner {
     strings: Vec<Box<str>>,
+    /// Precomputed lowercase form only for non-ASCII commands (ASCII uses zero-alloc comparison).
+    lowercase: Vec<Option<Box<str>>>,
     hashes: Vec<u64>,
     buckets: Vec<u32>,
     hasher: FxBuildHasher,
@@ -43,6 +45,7 @@ impl CommandInterner {
     pub fn new() -> Self {
         Self {
             strings: Vec::new(),
+            lowercase: Vec::new(),
             hashes: Vec::new(),
             buckets: vec![EMPTY_SLOT; 64],
             hasher: FxBuildHasher,
@@ -60,7 +63,9 @@ impl CommandInterner {
         let hasher = FxBuildHasher;
         let mask = cap - 1;
 
+        let mut lowercase = Vec::with_capacity(len);
         for (id, s) in strings.iter().enumerate() {
+            lowercase.push((!s.is_ascii()).then(|| s.to_lowercase().into_boxed_str()));
             let hash = hasher.hash_one(s.as_ref());
             hashes.push(hash);
             let mut idx = (hash as usize) & mask;
@@ -72,6 +77,7 @@ impl CommandInterner {
 
         Self {
             strings,
+            lowercase,
             hashes,
             buckets,
             hasher,
@@ -102,6 +108,12 @@ impl CommandInterner {
         &self.strings[id.0 as usize]
     }
 
+    /// Returns the precomputed lowercase form for non-ASCII commands, or `None` for ASCII.
+    #[inline]
+    pub(crate) fn get_lower(&self, id: CmdId) -> Option<&str> {
+        self.lowercase[id.0 as usize].as_deref()
+    }
+
     /// Looks up `cmd` without mutating or allocating.
     #[inline]
     pub fn lookup(&self, cmd: &str) -> Option<CmdId> {
@@ -125,6 +137,8 @@ impl CommandInterner {
                 let raw_id = u32::try_from(self.strings.len())
                     .expect("CommandInterner capacity exceeded u32::MAX");
                 self.strings.push(cmd.into());
+                self.lowercase
+                    .push((!cmd.is_ascii()).then(|| cmd.to_lowercase().into_boxed_str()));
                 self.hashes.push(hash);
                 self.buckets[idx] = raw_id;
                 CmdId(raw_id)

@@ -1,9 +1,9 @@
 mod input;
 mod nav;
 mod render;
-mod text;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use crate::highlight::Highlighter;
 use crate::pager::PagerState;
@@ -23,6 +23,7 @@ pub(super) struct TabAcceptSnapshot {
 }
 
 /// Ação retornada pelo editor ao PTY wrapper após processar uma tecla.
+#[derive(Debug, PartialEq, Eq)]
 pub enum EditorAction {
     /// Continua editando normalmente.
     Continue,
@@ -84,7 +85,9 @@ pub struct LineEditor {
     pub(super) search_ui: SearchUi,
     pub(super) term_cols: usize,
     pub(super) term_rows: usize,
+    pub(super) prompt_wrap_col: usize,
     pub(super) prompt_col: usize,
+    pub(super) prompt_rows: usize,
     pub(super) ever_scrolled_below: bool,
     pub(super) last_cursor_row: usize,
     pub(super) render_buf: String,
@@ -124,7 +127,9 @@ impl LineEditor {
             search_ui: SearchUi::new(),
             term_cols: 120,
             term_rows: 40,
+            prompt_wrap_col: 0,
             prompt_col: 0,
+            prompt_rows: 0,
             ever_scrolled_below: false,
             last_cursor_row: 0,
             render_buf: String::with_capacity(256),
@@ -135,18 +140,24 @@ impl LineEditor {
     pub fn set_terminal_size(&mut self, cols: u16, rows: u16) {
         self.term_cols = (cols as usize).max(1);
         self.term_rows = (rows as usize).max(1);
-        self.pager.set_max_rows((self.term_rows / 3).clamp(3, 8));
-        if self.prompt_col >= self.term_cols {
-            self.prompt_col %= self.term_cols;
-        }
+        // Recalcula a geometria completa do prompt contra a largura nova.
+        self.prompt_col = self.prompt_wrap_col % self.term_cols;
+        self.prompt_rows = self.prompt_wrap_col / self.term_cols;
+        let avail = self.term_rows.saturating_sub(self.prompt_rows + 1);
+        self.pager
+            .set_max_rows((self.term_rows / 3).clamp(1, 8).min(avail));
+        self.ever_scrolled_below = false;
+        self.last_cursor_row = 0;
     }
 
     pub fn set_prompt_col(&mut self, col: usize) {
+        self.prompt_wrap_col = col;
         self.prompt_col = if self.term_cols > 0 {
             col % self.term_cols
         } else {
             col
         };
+        self.prompt_rows = col.checked_div(self.term_cols).unwrap_or(0);
         self.ever_scrolled_below = false;
         self.last_cursor_row = 0;
     }

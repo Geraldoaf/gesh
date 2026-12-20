@@ -47,6 +47,34 @@ pub(super) fn sanitize_ghost_suffix(suffix: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Versão do buffer para render: mantém `\n` (multi-linha), troca `\r`/`\t`
+/// por espaço e descarta os demais caracteres de controle (ESC/OSC/CSI/BEL),
+/// mapeando junto o offset do cursor para a string sanitizada. Sem controles,
+/// devolve borrow com o cursor intacto (custo zero no caso comum).
+pub(super) fn sanitize_buffer_view(buffer: &str, cursor: usize) -> (Cow<'_, str>, usize) {
+    let cursor = cursor.min(buffer.len());
+    if !buffer.chars().any(|c| c.is_control() && c != '\n') {
+        return (Cow::Borrowed(buffer), cursor);
+    }
+    let mut out = String::with_capacity(buffer.len());
+    let mut view_cursor = 0usize;
+    for (idx, ch) in buffer.char_indices() {
+        if idx == cursor {
+            view_cursor = out.len();
+        }
+        match ch {
+            '\n' => out.push('\n'),
+            '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    if cursor == buffer.len() {
+        view_cursor = out.len();
+    }
+    (Cow::Owned(out), view_cursor)
+}
+
 pub(super) fn resolve_path_for_pwd_with_home(
     word: &str,
     pwd: &str,
@@ -76,6 +104,46 @@ pub(super) fn shell_quote_tilde_safe(s: &str) -> String {
     shell_quote(s)
 }
 
+/// Quoteia um caminho aceito via completion apenas quando ele contém metacaracteres
+/// do shell (espaço, `$`, crase, parênteses, globs...) ou caracteres de controle,
+/// preservando `~`/`~/` fora das aspas e nomes UTF-8 com acentos sem aspas desnecessárias.
+pub(super) fn quote_completed_path(rep: &str) -> String {
+    let needs_quote = rep.char_indices().any(|(idx, ch)| {
+        ch.is_control()
+            || matches!(
+                ch,
+                ' ' | '\t'
+                    | '$'
+                    | '`'
+                    | '"'
+                    | '\''
+                    | '\\'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '*'
+                    | '?'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '<'
+                    | '>'
+                    | '!'
+                    | '#'
+                    | '='
+            )
+            || (ch == '~' && idx > 0)
+    });
+    if needs_quote {
+        shell_quote_tilde_safe(rep)
+    } else {
+        rep.to_string()
+    }
+}
+
 pub(super) fn sanitize_pasted_text(text: &str) -> String {
     let trimmed = text.trim_end_matches(['\r', '\n']);
     let mut out = String::with_capacity(trimmed.len());
@@ -88,6 +156,8 @@ pub(super) fn sanitize_pasted_text(text: &str) -> String {
             out.push(' ');
         } else if ch == '\n' || ch == '\t' {
             out.push(' ');
+        } else if ch.is_control() {
+            // Descarta caracteres de controle arbitrários (ESC/CSI/OSC/BEL/C1)
         } else {
             out.push(ch);
         }
@@ -152,4 +222,3 @@ pub(super) fn next_word_boundary(s: &str, idx: usize) -> usize {
     }
     s.len()
 }
-

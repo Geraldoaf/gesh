@@ -22,7 +22,6 @@ pub(super) fn source_rank(source: SuggestionSource) -> u8 {
     }
 }
 
-
 #[derive(Clone, Copy)]
 enum HeapKind<'a> {
     Subtree(&'a RadixNode),
@@ -81,14 +80,27 @@ impl Ord for HeapEntry<'_> {
                     HeapKind::Terminal { validated: a, .. },
                     HeapKind::Terminal { validated: b, .. },
                 ) => a.cmp(b),
-                (HeapKind::Subtree(a), HeapKind::Subtree(b)) => std::ptr::from_ref(*a)
-                    .addr()
-                    .cmp(&std::ptr::from_ref(*b).addr()),
+                (HeapKind::Subtree(a), HeapKind::Subtree(b)) => {
+                    // Content tie-break (edge, entry CmdId, child count, first child edge):
+                    // pointer addresses vary across runs (ASLR) and are not stable.
+                    b.edge()
+                        .cmp(a.edge())
+                        .then_with(|| {
+                            let a_id = a.entry().map(|(id, _)| id.as_u32());
+                            let b_id = b.entry().map(|(id, _)| id.as_u32());
+                            b_id.cmp(&a_id)
+                        })
+                        .then_with(|| a.children().len().cmp(&b.children().len()))
+                        .then_with(|| {
+                            let a_first = a.children().first().map(|c| c.edge());
+                            let b_first = b.children().first().map(|c| c.edge());
+                            b_first.cmp(&a_first)
+                        })
+                }
                 _ => std::cmp::Ordering::Equal,
             })
     }
 }
-
 
 impl Engine {
     pub fn suggest_top(&self, pwd: &str, prefix: &str) -> Option<String> {
@@ -199,6 +211,8 @@ impl Engine {
             return Vec::new();
         }
 
+        let mut pwd_buf = String::new();
+        let pwd = crate::dir_tree::canonical_pwd(pwd, &mut pwd_buf);
         let interner = self.tree.interner();
         let ctx = self.tree.resolve_context(pwd);
         let mut heap: BinaryHeap<HeapEntry<'_>> = BinaryHeap::new();
@@ -474,8 +488,16 @@ impl Engine {
             return;
         }
 
+        let exact_trie = ctx.exact();
         let mut ranked: Vec<Suggestion> = Vec::with_capacity(raw_matches.len());
         for (id, cmd, match_bonus) in raw_matches {
+            if self.config.strict_dir
+                && exact_trie
+                    .and_then(|exact| DirTree::find_trie_stats(exact, cmd, id))
+                    .is_none()
+            {
+                continue;
+            }
             let factor = if self.config.validate_cd_paths {
                 validate_path(cmd, pwd, self.home_dir.as_deref())
             } else {

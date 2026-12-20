@@ -23,7 +23,10 @@ pub(crate) fn format_stats_report(stats: &EngineStats) -> String {
             }
         }
         None => {
-            let _ = writeln!(out, "  Snapshot (bin)  : não gerado (execute `gesh compact`)");
+            let _ = writeln!(
+                out,
+                "  Snapshot (bin)  : não gerado (execute `gesh compact`)"
+            );
         }
     }
     if !stats.top_directories.is_empty() {

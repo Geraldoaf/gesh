@@ -4,6 +4,80 @@ use crate::fxhash::{FxHashMap, FxHashSet};
 use crate::interner::CmdId;
 use crate::radix::RadixTrie;
 use crate::score::{compute_score, path_validity_factor};
+use std::cmp::{Ordering, Reverse};
+use std::collections::BinaryHeap;
+
+struct RecentEntry<'a> {
+    last_used: u64,
+    count: u32,
+    score: f64,
+    id: CmdId,
+    cmd: &'a str,
+    source: SuggestionSource,
+}
+
+impl Eq for RecentEntry<'_> {}
+impl PartialEq for RecentEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl PartialOrd for RecentEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RecentEntry<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.last_used
+            .cmp(&other.last_used)
+            .then_with(|| self.count.cmp(&other.count))
+            .then_with(|| other.cmd.cmp(self.cmd))
+    }
+}
+
+struct SearchEntry<'a> {
+    score: f64,
+    last_used: u64,
+    count: u32,
+    source: SuggestionSource,
+    cmd: &'a str,
+}
+
+impl Eq for SearchEntry<'_> {}
+impl PartialEq for SearchEntry<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl PartialOrd for SearchEntry<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SearchEntry<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| self.last_used.cmp(&other.last_used))
+            .then_with(|| self.count.cmp(&other.count))
+            .then_with(|| other.cmd.cmp(self.cmd))
+    }
+}
+
+#[inline]
+fn push_top_k<T: Ord>(heap: &mut BinaryHeap<Reverse<T>>, item: T, k: usize) {
+    if k == 0 {
+        return;
+    }
+    if heap.len() < k {
+        heap.push(Reverse(item));
+    } else if let Some(mut min) = heap.peek_mut() {
+        if item > min.0 {
+            min.0 = item;
+        }
+    }
+}
 
 impl Engine {
     /// Retorna os comandos executados mais recentemente (priorizando `pwd`, depois histórico global).
@@ -11,6 +85,8 @@ impl Engine {
         if limit == 0 {
             return Vec::new();
         }
+        let mut pwd_buf = String::new();
+        let pwd = crate::dir_tree::canonical_pwd(pwd, &mut pwd_buf);
         let now_secs = unix_now();
         let interner = self.tree.interner();
         let ctx = self.tree.resolve_context(pwd);
@@ -19,7 +95,8 @@ impl Engine {
         let mut results = Vec::with_capacity(limit);
 
         if let Some(exact) = ctx.exact() {
-            let mut local = Vec::new();
+            let mut heap: BinaryHeap<Reverse<RecentEntry<'_>>> =
+                BinaryHeap::with_capacity(limit + 1);
             exact.for_each_entry(|id, stats| {
                 let cmd = interner.get(id);
                 let factor = if self.config.validate_cd_paths {
@@ -33,31 +110,37 @@ impl Engine {
                 let score =
                     compute_score(&stats, self.config.weight_exact_dir, now_secs, &self.config)
                         * factor;
-                local.push((
-                    id,
-                    Suggestion {
-                        command: cmd.to_string(),
-                        score,
-                        count: stats.count,
+                push_top_k(
+                    &mut heap,
+                    RecentEntry {
                         last_used: stats.last_used,
+                        count: stats.count,
+                        score,
+                        id,
+                        cmd,
                         source: SuggestionSource::ExactDir,
                     },
-                ));
+                    limit,
+                );
             });
-            local.sort_by(|a, b| {
-                b.1.last_used
-                    .cmp(&a.1.last_used)
-                    .then_with(|| b.1.count.cmp(&a.1.count))
-                    .then_with(|| a.1.command.cmp(&b.1.command))
-            });
-            for (id, item) in local.into_iter().take(limit) {
-                seen.insert(id);
-                results.push(item);
+            let mut local: Vec<RecentEntry<'_>> = heap.into_iter().map(|r| r.0).collect();
+            local.sort_by(|a, b| b.cmp(a));
+            for entry in local {
+                seen.insert(entry.id);
+                results.push(Suggestion {
+                    command: entry.cmd.to_string(),
+                    score: entry.score,
+                    count: entry.count,
+                    last_used: entry.last_used,
+                    source: entry.source,
+                });
             }
         }
 
         if results.len() < limit {
-            let mut global = Vec::new();
+            let remaining = limit - results.len();
+            let mut heap: BinaryHeap<Reverse<RecentEntry<'_>>> =
+                BinaryHeap::with_capacity(remaining + 1);
             self.tree.global_trie().for_each_entry(|id, stats| {
                 if seen.contains(&id) {
                     return;
@@ -74,21 +157,30 @@ impl Engine {
                 let score =
                     compute_score(&stats, self.config.weight_global, now_secs, &self.config)
                         * factor;
-                global.push(Suggestion {
-                    command: cmd.to_string(),
-                    score,
-                    count: stats.count,
-                    last_used: stats.last_used,
-                    source: SuggestionSource::Global,
+                push_top_k(
+                    &mut heap,
+                    RecentEntry {
+                        last_used: stats.last_used,
+                        count: stats.count,
+                        score,
+                        id,
+                        cmd,
+                        source: SuggestionSource::Global,
+                    },
+                    remaining,
+                );
+            });
+            let mut global: Vec<RecentEntry<'_>> = heap.into_iter().map(|r| r.0).collect();
+            global.sort_by(|a, b| b.cmp(a));
+            for entry in global {
+                results.push(Suggestion {
+                    command: entry.cmd.to_string(),
+                    score: entry.score,
+                    count: entry.count,
+                    last_used: entry.last_used,
+                    source: entry.source,
                 });
-            });
-            global.sort_by(|a, b| {
-                b.last_used
-                    .cmp(&a.last_used)
-                    .then_with(|| b.count.cmp(&a.count))
-                    .then_with(|| a.command.cmp(&b.command))
-            });
-            results.extend(global.into_iter().take(limit - results.len()));
+            }
         }
 
         results
@@ -105,6 +197,8 @@ impl Engine {
         if limit == 0 {
             return Vec::new();
         }
+        let mut pwd_buf = String::new();
+        let pwd = crate::dir_tree::canonical_pwd(pwd, &mut pwd_buf);
         let q_trimmed = query.trim();
         if q_trimmed.is_empty() {
             return match scope {
@@ -114,6 +208,8 @@ impl Engine {
                     let ctx = self.tree.resolve_context(pwd);
                     let mut out = Vec::new();
                     if let Some(exact) = ctx.exact() {
+                        let mut heap: BinaryHeap<Reverse<RecentEntry<'_>>> =
+                            BinaryHeap::with_capacity(limit + 1);
                         exact.for_each_entry(|id, stats| {
                             let cmd = interner.get(id);
                             let score = compute_score(
@@ -122,21 +218,30 @@ impl Engine {
                                 now_secs,
                                 &self.config,
                             );
+                            push_top_k(
+                                &mut heap,
+                                RecentEntry {
+                                    last_used: stats.last_used,
+                                    count: stats.count,
+                                    score,
+                                    id,
+                                    cmd,
+                                    source: SuggestionSource::ExactDir,
+                                },
+                                limit,
+                            );
+                        });
+                        let mut top: Vec<RecentEntry<'_>> = heap.into_iter().map(|r| r.0).collect();
+                        top.sort_by(|a, b| b.cmp(a));
+                        for entry in top {
                             out.push(Suggestion {
-                                command: cmd.to_string(),
-                                score,
-                                count: stats.count,
-                                last_used: stats.last_used,
-                                source: SuggestionSource::ExactDir,
+                                command: entry.cmd.to_string(),
+                                score: entry.score,
+                                count: entry.count,
+                                last_used: entry.last_used,
+                                source: entry.source,
                             });
-                        });
-                        out.sort_by(|a, b| {
-                            b.last_used
-                                .cmp(&a.last_used)
-                                .then_with(|| b.count.cmp(&a.count))
-                                .then_with(|| a.command.cmp(&b.command))
-                        });
-                        out.truncate(limit);
+                        }
                     }
                     out
                 }
@@ -147,15 +252,42 @@ impl Engine {
         let now_secs = unix_now();
         let interner = self.tree.interner();
         let ctx = self.tree.resolve_context(pwd);
-        let q_lower = q_trimmed.to_lowercase();
-        let q_tokens: Vec<&str> = q_lower.split_whitespace().collect();
+        // Smart-case: consulta toda minúscula = insensível; qualquer maiúscula = sensível.
+        let q_case_sensitive = q_trimmed.chars().any(char::is_uppercase);
+        let q_tokens_raw: Vec<&str> = if q_case_sensitive {
+            q_trimmed.split_whitespace().collect()
+        } else {
+            Vec::new()
+        };
+        let q_lower = if q_case_sensitive {
+            String::new()
+        } else {
+            q_trimmed.to_lowercase()
+        };
+        let q_tokens_lower: Vec<&str> = if q_case_sensitive {
+            Vec::new()
+        } else {
+            q_lower.split_whitespace().collect()
+        };
         let q_is_ascii = q_lower.is_ascii();
 
-        let match_bonus = |cmd: &str| -> Option<f64> {
-            if q_is_ascii && cmd.is_ascii() {
+        let match_bonus = |id: CmdId, cmd: &str| -> Option<f64> {
+            if q_case_sensitive {
+                if cmd.contains(q_trimmed) {
+                    Some(2.0)
+                } else if q_tokens_raw.iter().all(|tok| cmd.contains(tok)) {
+                    Some(1.0)
+                } else {
+                    None
+                }
+            } else if cmd.is_ascii() {
+                if !q_is_ascii {
+                    // Um comando ASCII puro não pode conter bytes UTF-8 não-ASCII.
+                    return None;
+                }
                 if contains_ascii_ignore_case(cmd, &q_lower) {
                     Some(2.0)
-                } else if q_tokens
+                } else if q_tokens_lower
                     .iter()
                     .all(|tok| contains_ascii_ignore_case(cmd, tok))
                 {
@@ -164,10 +296,10 @@ impl Engine {
                     None
                 }
             } else {
-                let cmd_lower = cmd.to_lowercase();
+                let cmd_lower = interner.get_lower(id)?;
                 if cmd_lower.contains(&q_lower) {
                     Some(2.0)
-                } else if q_tokens.iter().all(|tok| cmd_lower.contains(tok)) {
+                } else if q_tokens_lower.iter().all(|tok| cmd_lower.contains(tok)) {
                     Some(1.0)
                 } else {
                     None
@@ -175,35 +307,27 @@ impl Engine {
             }
         };
 
-        let mut best: FxHashMap<CmdId, Suggestion> = FxHashMap::default();
+        let mut best: FxHashMap<CmdId, (f64, crate::radix::CommandStats, SuggestionSource)> =
+            FxHashMap::default();
         let mut collect_trie = |trie: &RadixTrie, weight: f64, source: SuggestionSource| {
             trie.for_each_entry(|id, stats| {
                 let cmd = interner.get(id);
-                let Some(bonus) = match_bonus(cmd) else {
+                let Some(bonus) = match_bonus(id, cmd) else {
                     return;
                 };
                 let score = compute_score(&stats, weight, now_secs, &self.config) * bonus;
                 best.entry(id)
                     .and_modify(|existing| {
                         let better = score
-                            .total_cmp(&existing.score)
-                            .then_with(|| stats.last_used.cmp(&existing.last_used))
-                            .then_with(|| stats.count.cmp(&existing.count))
-                            .then_with(|| source_rank(source).cmp(&source_rank(existing.source)));
+                            .total_cmp(&existing.0)
+                            .then_with(|| stats.last_used.cmp(&existing.1.last_used))
+                            .then_with(|| stats.count.cmp(&existing.1.count))
+                            .then_with(|| source_rank(source).cmp(&source_rank(existing.2)));
                         if better == std::cmp::Ordering::Greater {
-                            existing.score = score;
-                            existing.count = stats.count;
-                            existing.last_used = stats.last_used;
-                            existing.source = source;
+                            *existing = (score, stats, source);
                         }
                     })
-                    .or_insert_with(|| Suggestion {
-                        command: cmd.to_string(),
-                        score,
-                        count: stats.count,
-                        last_used: stats.last_used,
-                        source,
-                    });
+                    .or_insert((score, stats, source));
             });
         };
 
@@ -247,16 +371,31 @@ impl Engine {
             }
         }
 
-        let mut list: Vec<Suggestion> = best.into_values().collect();
-        list.sort_by(|a, b| {
-            b.score
-                .total_cmp(&a.score)
-                .then_with(|| b.last_used.cmp(&a.last_used))
-                .then_with(|| b.count.cmp(&a.count))
-                .then_with(|| a.command.cmp(&b.command))
-        });
-        list.truncate(limit);
-        list
+        let mut heap: BinaryHeap<Reverse<SearchEntry<'_>>> = BinaryHeap::with_capacity(limit + 1);
+        for (id, (score, stats, source)) in best {
+            push_top_k(
+                &mut heap,
+                SearchEntry {
+                    score,
+                    last_used: stats.last_used,
+                    count: stats.count,
+                    source,
+                    cmd: interner.get(id),
+                },
+                limit,
+            );
+        }
+        let mut top: Vec<SearchEntry<'_>> = heap.into_iter().map(|r| r.0).collect();
+        top.sort_by(|a, b| b.cmp(a));
+        top.into_iter()
+            .map(|entry| Suggestion {
+                command: entry.cmd.to_string(),
+                score: entry.score,
+                count: entry.count,
+                last_used: entry.last_used,
+                source: entry.source,
+            })
+            .collect()
     }
 
     /// Retorna estatísticas consolidadas sobre comandos, diretórios e armazenamento.

@@ -1,3 +1,4 @@
+use crate::cli_io::sanitize_terminal_text;
 use std::collections::HashMap;
 
 /// Valida nome de variável de ambiente (`^[A-Za-z_][A-Za-z0-9_]*$`).
@@ -56,6 +57,10 @@ pub fn is_safe_dotenv_key(key: &str) -> bool {
             | "HISTFILE"
             | "HISTCONTROL"
             | "HISTIGNORE"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "RUBYOPT"
+            | "PERL5OPT"
             | "GLIBC_TUNABLES"
             | "GCONV_PATH"
             | "HOSTALIASES"
@@ -86,7 +91,12 @@ pub fn validate_profile_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn upsert_kv(entries: &mut Vec<(String, String)>, index: &mut HashMap<String, usize>, k: String, v: String) {
+pub(super) fn upsert_kv(
+    entries: &mut Vec<(String, String)>,
+    index: &mut HashMap<String, usize>,
+    k: String,
+    v: String,
+) {
     if let Some(&idx) = index.get(&k) {
         entries[idx].1 = v;
     } else {
@@ -145,20 +155,20 @@ pub fn parse_dotenv(content: &str) -> Result<Vec<(String, String)>, String> {
         let header = &normalized[pos..line_slice_end];
 
         let Some(eq_rel) = header.find('=') else {
-            return Err(format!(
-                "Linha {entry_line}: esperado formato CHAVE=VALOR."
-            ));
+            return Err(format!("Linha {entry_line}: esperado formato CHAVE=VALOR."));
         };
 
         let key = header[..eq_rel].trim();
         if !is_valid_env_key(key) {
             return Err(format!(
-                "Linha {entry_line}: nome de variável inválido '{key}'."
+                "Linha {entry_line}: nome de variável inválido '{}'.",
+                sanitize_terminal_text(key)
             ));
         }
         if !is_safe_dotenv_key(key) {
             return Err(format!(
-                "Linha {entry_line}: variável protegida/perigosa não permitida em .env: '{key}'."
+                "Linha {entry_line}: variável protegida/perigosa não permitida em .env: '{}'.",
+                sanitize_terminal_text(key)
             ));
         }
 
@@ -353,11 +363,15 @@ pub fn parse_nul_pairs(bytes: &[u8]) -> Result<Vec<(String, String)>, String> {
         let key = std::str::from_utf8(&bytes[pos..pos + k_rel])
             .map_err(|err| format!("Chave UTF-8 inválida na entrada --from-nul: {err}"))?;
         if !is_valid_env_key(key) {
-            return Err(format!("Nome de variável inválido na entrada --from-nul: '{key}'."));
+            return Err(format!(
+                "Nome de variável inválido na entrada --from-nul: '{}'.",
+                sanitize_terminal_text(key)
+            ));
         }
         if !is_safe_dotenv_key(key) {
             return Err(format!(
-                "Variável protegida/perigosa não permitida na entrada --from-nul: '{key}'."
+                "Variável protegida/perigosa não permitida na entrada --from-nul: '{}'.",
+                sanitize_terminal_text(key)
             ));
         }
         pos += k_rel + 1;

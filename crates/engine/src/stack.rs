@@ -4,8 +4,18 @@ use crate::radix::{CommandStats, RadixTrie};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 const MAX_ANCESTOR_DEPTH: usize = 6;
+const STACK_CACHE_TTL: Duration = Duration::from_secs(10);
+const STACK_CACHE_MAX_ENTRIES: usize = 512;
+
+/// Entrada do cache de detecção com a hora em que foi computada.
+#[derive(Debug, Clone)]
+struct CachedStacks {
+    stacks: Vec<ProjectStack>,
+    cached_at: Instant,
+}
 
 /// Detected project ecosystem stack based on repository/project marker files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,10 +29,17 @@ pub enum ProjectStack {
 }
 
 /// Maintains per-stack [`RadixTrie`]s and a thread-safe `pwd -> Vec<ProjectStack>` cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StackIndex {
     tries: HashMap<ProjectStack, RadixTrie>,
-    cache: RwLock<HashMap<String, Vec<ProjectStack>>>,
+    cache: RwLock<HashMap<String, CachedStacks>>,
+    ttl: Duration,
+}
+
+impl Default for StackIndex {
+    fn default() -> Self {
+        Self::with_ttl(STACK_CACHE_TTL)
+    }
 }
 
 impl StackIndex {
@@ -30,26 +47,46 @@ impl StackIndex {
         Self::default()
     }
 
+    pub(crate) fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            tries: HashMap::new(),
+            cache: RwLock::new(HashMap::new()),
+            ttl,
+        }
+    }
+
     /// Returns the cached or detected stacks for `pwd`.
     pub fn stacks_for_pwd(&self, pwd: &str, home_dir: Option<&Path>) -> Vec<ProjectStack> {
         if pwd.is_empty() {
             return Vec::new();
         }
+        let now = Instant::now();
         if let Some(cached) = self
             .cache
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(pwd)
-            .cloned()
         {
-            return cached;
+            if now.duration_since(cached.cached_at) < self.ttl {
+                return cached.stacks.clone();
+            }
         }
 
         let detected = detect_stacks_uncached(pwd, home_dir);
-        self.cache
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pwd.to_owned(), detected.clone());
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= STACK_CACHE_MAX_ENTRIES {
+            cache.retain(|_, v| now.duration_since(v.cached_at) < self.ttl);
+            if cache.len() >= STACK_CACHE_MAX_ENTRIES {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            pwd.to_owned(),
+            CachedStacks {
+                stacks: detected.clone(),
+                cached_at: now,
+            },
+        );
         detected
     }
 
@@ -190,5 +227,22 @@ mod tests {
 
         let rust_trie = idx.trie(ProjectStack::Rust).unwrap();
         assert_eq!(rust_trie.query_prefix_ids("cargo ").len(), 1);
+    }
+
+    #[test]
+    fn stack_cache_expires_and_picks_up_new_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = StackIndex::with_ttl(Duration::from_millis(20));
+        let pwd = dir.path().to_str().unwrap();
+
+        assert!(idx.stacks_for_pwd(pwd, None).is_empty());
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
+        assert!(idx.stacks_for_pwd(pwd, None).is_empty());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(idx.stacks_for_pwd(pwd, None).contains(&ProjectStack::Rust));
     }
 }

@@ -17,11 +17,10 @@ pub fn metadata_file_id(_meta: &fs::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-/// Returns the current effective UID on Unix by inspecting `/proc/self`.
+/// Returns the current effective UID on Unix using `geteuid(2)` via `rustix`.
 #[cfg(unix)]
 pub fn current_euid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").ok().map(|m| m.uid())
+    Some(rustix::process::geteuid().as_raw())
 }
 
 /// Ensures `dir` exists as a private directory (`0700` on Unix), is not a symlink,
@@ -37,10 +36,7 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing symlink or non-directory path: {}",
-                        dir.display()
-                    ),
+                    format!("refusing symlink or non-directory path: {}", dir.display()),
                 ));
             }
             if let Some(euid) = current_euid() {
@@ -102,11 +98,7 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        {
-            // O_NOFOLLOW on Linux x86/x86_64 (no libc dependency under #![forbid(unsafe_code)])
-            opts.custom_flags(0o400000);
-        }
+        opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     let file = opts.open(path)?;
     #[cfg(unix)]
@@ -128,7 +120,10 @@ pub fn open_private_append(path: &Path) -> io::Result<File> {
             if fmeta.uid() != euid || lmeta.uid() != euid {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    format!("refusing file not owned by current user: {}", path.display()),
+                    format!(
+                        "refusing file not owned by current user: {}",
+                        path.display()
+                    ),
                 ));
             }
         }

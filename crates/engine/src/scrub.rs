@@ -65,9 +65,7 @@ fn unquote_value(s: &str) -> &str {
     let s = s.trim_matches(|c: char| matches!(c, ';' | ','));
     if s.len() >= 2 {
         let b = s.as_bytes();
-        if (b[0] == b'"' && b[b.len() - 1] == b'"')
-            || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
-        {
+        if (b[0] == b'"' && b[b.len() - 1] == b'"') || (b[0] == b'\'' && b[b.len() - 1] == b'\'') {
             return &s[1..s.len() - 1];
         }
     }
@@ -98,22 +96,26 @@ fn has_pem_private_key_marker(cmd: &str) -> bool {
     cmd[start..].contains("PRIVATE KEY-----")
 }
 
-fn is_secret_name(name: &str) -> bool {
-    if name.is_empty()
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+/// Keywords que marcam um nome de variável como portador de segredo, em qualquer
+/// posição do nome e sem diferenciar maiúsculas (ex.: `MYTOKEN`, `gitlabToken`,
+/// `APIcredential`). `_KEY` fica apenas como sufixo (junto de `KEY` exato e
+/// variantes comuns sem `_`) para não mascarar nomes como `MONKEY` ou `KEYBOARD`.
+const SECRET_NAME_KEYWORDS: [&str; 5] = ["TOKEN", "SECRET", "CREDENTIAL", "PASSWORD", "PASSWD"];
+
+pub fn is_secret_name(name: &str) -> bool {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
         return false;
     }
 
     let upper = name.to_ascii_uppercase();
-    upper.ends_with("_TOKEN")
-        || upper.ends_with("_SECRET")
+    upper == "KEY"
         || upper.ends_with("_KEY")
-        || upper.ends_with("_PASSWORD")
-        || upper.ends_with("_PASSWD")
-        || matches!(upper.as_str(), "TOKEN" | "SECRET" | "PASSWORD" | "PASSWD")
+        || upper.ends_with("APIKEY")
+        || upper.ends_with("PRIVATEKEY")
+        || upper.ends_with("PRIVKEY")
+        || upper.ends_with("SECRETKEY")
+        || upper.ends_with("ACCESSKEY")
+        || SECRET_NAME_KEYWORDS.iter().any(|kw| upper.contains(kw))
 }
 
 fn has_secret_env_assignment(tok: &str) -> bool {
@@ -189,7 +191,14 @@ fn has_user_pass_flag(tok: &str, next_raw: Option<&str>) -> bool {
 }
 
 fn is_secret_header_token(tok: &str, next_raw: Option<&str>) -> bool {
-    let lower = tok.to_ascii_lowercase();
+    // Handle `-H'X-API-Key: secret'` / `-H"x-auth-token:secret"` without space after `-H`.
+    let stripped = if let Some(rest) = tok.strip_prefix("-H") {
+        let rest = rest.trim_start_matches(['\'', '"']);
+        rest
+    } else {
+        tok
+    };
+    let lower = stripped.to_ascii_lowercase();
     for header in ["x-api-key:", "x-auth-token:"] {
         if let Some(after) = lower.strip_prefix(header) {
             if after.is_empty() {
@@ -200,7 +209,7 @@ fn is_secret_header_token(tok: &str, next_raw: Option<&str>) -> bool {
                     }
                 }
             } else {
-                let raw_after = &tok[header.len()..];
+                let raw_after = &stripped[header.len()..];
                 let val = unquote_value(raw_after).trim();
                 if !val.is_empty() && !is_env_var_reference(val) {
                     return true;
@@ -392,24 +401,26 @@ fn split_command_segments(cmd: &str) -> Vec<Vec<&str>> {
 }
 
 fn has_inline_secret_flag(tok: &str, next_raw: Option<&str>) -> bool {
-    let lower = tok.to_ascii_lowercase();
-
-    for flag in ["--password", "--token", "--secret"] {
-        if let Some(val_raw) = lower.strip_prefix(flag) {
-            if let Some(eq_rest) = val_raw.strip_prefix('=') {
-                let val = unquote_value(eq_rest).trim();
+    // Handle long flags such as `--api-key=xyz`, `--auth-token xyz`, `--client-secret=xyz`, etc.
+    if let Some(rest) = tok.strip_prefix("--") {
+        let (flag_name, eq_rhs) = match rest.split_once('=') {
+            Some((name, rhs)) => (name, Some(rhs)),
+            None => (rest, None),
+        };
+        let normalized_name = flag_name.replace('-', "_");
+        if is_secret_name(&normalized_name) {
+            if let Some(rhs) = eq_rhs {
+                let val = unquote_value(rhs).trim();
                 return !val.is_empty() && !is_env_var_reference(val);
             }
-            if val_raw.is_empty() {
-                if let Some(next) = next_raw {
-                    let next_val = unquote_value(trim_quotes_and_delims(next)).trim();
-                    if !next_val.is_empty()
-                        && !next_val.starts_with('-')
-                        && !matches!(next_val, ";" | "&&" | "||" | "|")
-                        && !is_env_var_reference(next_val)
-                    {
-                        return true;
-                    }
+            if let Some(next) = next_raw {
+                let next_val = unquote_value(trim_quotes_and_delims(next)).trim();
+                if !next_val.is_empty()
+                    && !next_val.starts_with('-')
+                    && !matches!(next_val, ";" | "&&" | "||" | "|")
+                    && !is_env_var_reference(next_val)
+                {
+                    return true;
                 }
             }
         }
@@ -437,9 +448,12 @@ fn is_bearer_secret(tok: &str, next_raw: Option<&str>) -> bool {
 
 fn contains_known_token_prefix(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    let prefixes: [(&[u8], usize, bool); 9] = [
+    let prefixes: [(&[u8], usize, bool); 14] = [
         (b"ghp_", 4, false),
         (b"gho_", 4, false),
+        (b"ghu_", 4, false),
+        (b"ghs_", 4, false),
+        (b"ghr_", 4, false),
         (b"github_pat_", 4, false),
         (b"sk-", 4, false),
         (b"AKIA", 8, true),
@@ -447,6 +461,8 @@ fn contains_known_token_prefix(raw: &str) -> bool {
         (b"xoxb-", 4, false),
         (b"xoxp-", 4, false),
         (b"npm_", 4, false),
+        (b"hf_", 4, false),
+        (b"pypi-", 4, false),
     ];
 
     for (prefix, min_payload, require_upper_alnum) in prefixes {
@@ -499,7 +515,9 @@ mod tests {
         assert!(contains_secret("aws_access_key=\"xyz123\" ./deploy.sh"));
         assert!(contains_secret("DB_PASSWORD=hunter2 psql"));
         assert!(contains_secret("db_passwd=hunter2 psql"));
-        assert!(!contains_secret("GITHUB_TOKEN=$MY_ENV_TOKEN gh auth status"));
+        assert!(!contains_secret(
+            "GITHUB_TOKEN=$MY_ENV_TOKEN gh auth status"
+        ));
         assert!(!contains_secret("FOO_KEY= ./script.sh"));
     }
 
@@ -514,7 +532,9 @@ mod tests {
         assert!(contains_secret("OPENAI_KEY=sk-proj12345678 python app.py"));
         assert!(contains_secret("echo sk-abc12345"));
         assert!(contains_secret("export ID=AKIAIOSFODNN7EXAMPLE"));
-        assert!(contains_secret("git clone https://oauth2:glpat-abc12345@gitlab.com/org/repo.git"));
+        assert!(contains_secret(
+            "git clone https://oauth2:glpat-abc12345@gitlab.com/org/repo.git"
+        ));
         assert!(contains_secret("echo xoxb-1234-5678-abcd"));
         assert!(contains_secret("echo xoxp-1234-5678-abcd"));
         assert!(contains_secret("echo npm_AbCdEf123456"));
@@ -545,7 +565,9 @@ mod tests {
         assert!(!contains_secret("gesh_env set OPENAI_API_KEY -p staging"));
         assert!(!contains_secret("gesh_env set API_URL https://example.com"));
         assert!(!contains_secret("gesh_env set OPENAI_API_KEY $MY_KEY"));
-        assert!(!contains_secret("gesh_env set OPENAI_API_KEY \"${MY_KEY}\""));
+        assert!(!contains_secret(
+            "gesh_env set OPENAI_API_KEY \"${MY_KEY}\""
+        ));
         assert!(!contains_secret("gesh_env set OPENAI_API_KEY \"\""));
         assert!(!contains_secret("gesh_env load .env"));
         assert!(!contains_secret("load_env .env.staging"));
@@ -553,29 +575,57 @@ mod tests {
         assert!(!contains_secret("gesh_env paste"));
         assert!(!contains_secret("gesh_env set OPENAI_API_KEY && echo ok"));
 
-        assert!(contains_secret("gesh_env set OPENAI_API_KEY my_super_secret_123"));
-        assert!(contains_secret("gesh_env set -p staging DB_PASSWORD hunter2"));
-        assert!(contains_secret("gesh_env set --save=work AUTH_TOKEN xyz789"));
-        assert!(contains_secret("gesh_env set --save work auth_token \"my secret\""));
-        assert!(contains_secret("gesh_env set OPENAI_API_KEY my_secret -p staging"));
+        assert!(contains_secret(
+            "gesh_env set OPENAI_API_KEY my_super_secret_123"
+        ));
+        assert!(contains_secret(
+            "gesh_env set -p staging DB_PASSWORD hunter2"
+        ));
+        assert!(contains_secret(
+            "gesh_env set --save=work AUTH_TOKEN xyz789"
+        ));
+        assert!(contains_secret(
+            "gesh_env set --save work auth_token \"my secret\""
+        ));
+        assert!(contains_secret(
+            "gesh_env set OPENAI_API_KEY my_secret -p staging"
+        ));
         assert!(contains_secret("gesh_env set MY_SECRET=rawvalue"));
-        assert!(contains_secret("echo ok && gesh_env set -p prod API_KEY secret123"));
-        assert!(contains_secret("echo ok;gesh_env set DB_PASSWD hunter2|cat"));
+        assert!(contains_secret(
+            "echo ok && gesh_env set -p prod API_KEY secret123"
+        ));
+        assert!(contains_secret(
+            "echo ok;gesh_env set DB_PASSWD hunter2|cat"
+        ));
     }
 
     #[test]
     fn detects_credential_urls_pem_jwts_curl_user_and_api_headers() {
         // Credential URLs
-        assert!(contains_secret("psql postgres://admin:hunter2@db.example.com:5432/app"));
-        assert!(contains_secret("redis-cli -u redis://default:s3cr3t@127.0.0.1:6379"));
-        assert!(!contains_secret("git clone https://git@github.com/org/repo.git"));
+        assert!(contains_secret(
+            "psql postgres://admin:hunter2@db.example.com:5432/app"
+        ));
+        assert!(contains_secret(
+            "redis-cli -u redis://default:s3cr3t@127.0.0.1:6379"
+        ));
+        assert!(!contains_secret(
+            "git clone https://git@github.com/org/repo.git"
+        ));
         assert!(!contains_secret("curl https://api.example.com/v1/status"));
-        assert!(!contains_secret("psql postgres://admin:$PGPASS@localhost/db"));
-        assert!(!contains_secret("psql postgres://admin:${PGPASS}@localhost/db"));
+        assert!(!contains_secret(
+            "psql postgres://admin:$PGPASS@localhost/db"
+        ));
+        assert!(!contains_secret(
+            "psql postgres://admin:${PGPASS}@localhost/db"
+        ));
 
         // PEM private key markers
-        assert!(contains_secret("echo '-----BEGIN RSA PRIVATE KEY-----\nMIIE...'"));
-        assert!(contains_secret("printf '-----BEGIN OPENSSH PRIVATE KEY-----'"));
+        assert!(contains_secret(
+            "echo '-----BEGIN RSA PRIVATE KEY-----\nMIIE...'"
+        ));
+        assert!(contains_secret(
+            "printf '-----BEGIN OPENSSH PRIVATE KEY-----'"
+        ));
         assert!(!contains_secret("cat -----BEGIN CERTIFICATE-----"));
 
         // JWTs
@@ -586,17 +636,31 @@ mod tests {
         assert!(!contains_secret("echo eyJfoo.bar.baz"));
 
         // curl -u / --user
-        assert!(contains_secret("curl -u alice:s3cr3t https://api.example.com"));
-        assert!(contains_secret("curl --user alice:s3cr3t https://api.example.com"));
-        assert!(contains_secret("curl --user=alice:s3cr3t https://api.example.com"));
+        assert!(contains_secret(
+            "curl -u alice:s3cr3t https://api.example.com"
+        ));
+        assert!(contains_secret(
+            "curl --user alice:s3cr3t https://api.example.com"
+        ));
+        assert!(contains_secret(
+            "curl --user=alice:s3cr3t https://api.example.com"
+        ));
         assert!(!contains_secret("curl -u myuser https://api.example.com"));
-        assert!(!contains_secret("curl -u alice:$MY_PASS https://api.example.com"));
+        assert!(!contains_secret(
+            "curl -u alice:$MY_PASS https://api.example.com"
+        ));
         assert!(!contains_secret("mysql -u root"));
 
         // X-API-Key / X-Auth-Token headers
-        assert!(contains_secret("curl -H 'X-API-Key: my_secret_val' https://api.example.com"));
-        assert!(contains_secret("curl -H 'x-auth-token:abc123' https://api.example.com"));
-        assert!(!contains_secret("curl -H 'X-API-Key: $API_KEY' https://api.example.com"));
+        assert!(contains_secret(
+            "curl -H 'X-API-Key: my_secret_val' https://api.example.com"
+        ));
+        assert!(contains_secret(
+            "curl -H 'x-auth-token:abc123' https://api.example.com"
+        ));
+        assert!(!contains_secret(
+            "curl -H 'X-API-Key: $API_KEY' https://api.example.com"
+        ));
     }
 
     #[test]
@@ -629,5 +693,29 @@ mod tests {
         assert!(!contains_secret(
             "curl -H 'Authorization:Bearer' -X GET https://api.example.com"
         ));
+    }
+
+    #[test]
+    fn expanded_secret_names_flags_headers_and_prefixes() {
+        assert!(contains_secret("MYTOKEN=abc123"));
+        assert!(contains_secret("APIcredential=xyz"));
+        assert!(contains_secret("gitlabToken=abc"));
+        assert!(contains_secret("mycredential=hunter2"));
+        assert!(contains_secret("APIKEY=xyz"));
+        assert!(contains_secret("KEY=xyz"));
+        assert!(contains_secret("cli --api-key=xyz"));
+        assert!(contains_secret("cli --auth-token mytok123"));
+        assert!(contains_secret("cli --client-secret=abc"));
+        assert!(contains_secret(
+            "curl -H'X-API-Key: secret123' https://api.example.com"
+        ));
+        assert!(contains_secret("export T=ghs_1234567890"));
+        assert!(contains_secret("export T=hf_1234567890"));
+        assert!(contains_secret("export T=pypi-1234567890"));
+
+        assert!(!contains_secret("echo \"my token is x\""));
+        assert!(!contains_secret("rg credential docs/"));
+        assert!(!contains_secret("MONKEY=1"));
+        assert!(!contains_secret("KEYBOARD=us"));
     }
 }

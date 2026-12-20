@@ -1,6 +1,6 @@
-use super::*;
 use super::render::{advance_cursor_pos, normalize_cursor_target};
 use super::text::prev_word_boundary;
+use super::*;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use gesh_engine::{config::EngineConfig, Engine, Suggestion, SuggestionSource};
 use std::fs;
@@ -14,8 +14,8 @@ impl TempDir {
     fn new(label: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir()
-            .join(format!("gesh-editor-{label}-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("gesh-editor-{label}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
@@ -62,7 +62,7 @@ impl Write for CountingWriter {
 fn render_uses_synchronized_output_single_write_and_reuses_buffer() {
     let mut editor = LineEditor::new();
     editor.buffer = "echo hi".to_string();
-    editor.cursor = 4;
+    editor.cursor = editor.buffer.len();
     editor.suggestions = vec![
         Suggestion {
             command: "echo hi world".to_string(),
@@ -89,7 +89,7 @@ fn render_uses_synchronized_output_single_write_and_reuses_buffer() {
 
     let output = String::from_utf8(writer.buf.clone()).unwrap();
     assert!(output.starts_with("\x1b[?2026h\x1b8\x1b[0J"));
-    assert!(output.ends_with("\x1b8\x1b[4C\x1b[?2026l"));
+    assert!(output.ends_with("\x1b8\x1b[7C\x1b[?2026l"));
     assert!(output.contains("\x1b[90m world\x1b[0m"));
     assert!(output.contains("\x1b[2;90m [1/2]\x1b[0m"));
 
@@ -980,4 +980,203 @@ fn refresh_suggestions_reuses_inline_candidates_capacity() {
     assert_eq!(editor.current_ghost_suffix(), Some("omcmda"));
     assert_eq!(editor.inline_candidates.capacity(), cap_before);
     assert_eq!(editor.inline_candidates.as_ptr(), ptr_before);
+}
+
+#[test]
+fn pasted_tab_becomes_space() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.handle_paste("col1\tcol2\tcol3", &engine, "/");
+    assert_eq!(editor.buffer, "col1 col2 col3");
+}
+
+#[test]
+fn render_sanitizes_esc_osc_csi_in_buffer_and_in_paste() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.handle_paste("echo \x1b]52;c;Zm9v\x07\x1b[38;5;196mX", &engine, "/");
+    let mut out = Vec::new();
+    editor.render(&mut out, "/", false).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(!rendered.contains("\x1b]52"));
+    assert!(!rendered.contains('\x07'));
+    assert!(!rendered.contains("\x1b[38;5;196m"));
+
+    editor.buffer = "echo \x1b[2Jhi".to_string();
+    editor.cursor = editor.buffer.len();
+    let mut out2 = Vec::new();
+    editor.render(&mut out2, "/", false).unwrap();
+    let rendered2 = String::from_utf8(out2).unwrap();
+    assert!(!rendered2.contains("\x1b[2J"));
+}
+
+#[test]
+fn ctrl_j_inserts_newline_without_submitting() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.buffer = "echo a".to_string();
+    editor.cursor = editor.buffer.len();
+
+    let act = editor.handle_key(
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+        &engine,
+        "/",
+    );
+    assert_eq!(act, EditorAction::Continue);
+    assert_eq!(editor.buffer, "echo a\n");
+    editor.handle_paste("echo b", &engine, "/");
+    let submit = editor.handle_key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &engine,
+        "/",
+    );
+    assert_eq!(submit, EditorAction::Submit("echo a\necho b".to_string()));
+
+    let mut out = Vec::new();
+    editor
+        .render_exit(&mut out, "/", Some("echo a\necho b"), true)
+        .unwrap();
+    let s = String::from_utf8(out).unwrap();
+    assert!(s.contains("\r\n"));
+}
+
+#[test]
+fn ctrl_d_eof_delete_right_and_explicit_noop_at_end() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+
+    // Vazio -> Eof
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &engine,
+            "/"
+        ),
+        EditorAction::Eof
+    );
+
+    // Meio -> apaga caractere UTF-8 à direita
+    editor.buffer = "aéb".to_string();
+    editor.cursor = 1;
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &engine,
+            "/"
+        ),
+        EditorAction::Continue
+    );
+    assert_eq!(editor.buffer, "ab");
+
+    // Fim -> no-op explícito
+    editor.cursor = editor.buffer.len();
+    assert_eq!(
+        editor.handle_key(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &engine,
+            "/"
+        ),
+        EditorAction::Continue
+    );
+    assert_eq!(editor.buffer, "ab");
+}
+
+#[test]
+fn ctrl_b_ctrl_f_move_one_char_and_accept_ghost() {
+    let mut engine = Engine::in_memory(EngineConfig::default());
+    engine.record_at("/", "cat report.txt", 100, 0);
+    let mut editor = LineEditor::new();
+    editor.buffer = "aéb".to_string();
+    editor.cursor = editor.buffer.len();
+
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &engine,
+        "/",
+    );
+    assert_eq!(editor.cursor, 3);
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        &engine,
+        "/",
+    );
+    assert_eq!(editor.cursor, 1);
+
+    editor.buffer = "cat rep".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.refresh_suggestions(&engine, "/");
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        &engine,
+        "/",
+    );
+    assert_eq!(editor.buffer, "cat report.txt");
+}
+
+#[test]
+fn ctrl_l_preserves_buffer_and_cursor() {
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.buffer = "cargo test".to_string();
+    editor.cursor = 5;
+    let act = editor.handle_key(
+        KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL),
+        &engine,
+        "/",
+    );
+    assert_eq!(act, EditorAction::ClearScreen);
+    assert_eq!(editor.buffer, "cargo test");
+    assert_eq!(editor.cursor, 5);
+}
+
+#[test]
+fn mid_cursor_hides_ghost_text() {
+    let mut engine = Engine::in_memory(EngineConfig::default());
+    engine.record_at("/", "cargo test --workspace", 100, 0);
+    let mut editor = LineEditor::new();
+    editor.buffer = "cargo te".to_string();
+    editor.cursor = 3;
+    editor.refresh_suggestions(&engine, "/");
+    assert_eq!(editor.current_ghost_suffix(), None);
+}
+
+#[test]
+fn resize_recomputes_prompt_geometry_and_caps_pager() {
+    let mut editor = LineEditor::new();
+    editor.set_prompt_col(85);
+    editor.set_terminal_size(40, 20);
+    assert_eq!(editor.prompt_rows, 2);
+    assert_eq!(editor.prompt_col, 5);
+
+    editor.set_terminal_size(120, 3);
+    assert_eq!(editor.prompt_rows, 0);
+    assert_eq!(editor.prompt_col, 85);
+}
+
+#[test]
+fn tab_and_right_quote_paths_with_metacharacters() {
+    let dir = TempDir::new("quote_completion");
+    fs::write(dir.0.join("my file.txt"), b"hi").unwrap();
+    let pwd = dir.0.to_str().unwrap();
+
+    let engine = Engine::in_memory(EngineConfig::default());
+    let mut editor = LineEditor::new();
+    editor.buffer = "cat my".to_string();
+    editor.cursor = editor.buffer.len();
+    editor.handle_key(
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        &engine,
+        pwd,
+    );
+    assert_eq!(editor.buffer, "cat 'my file.txt' ");
+
+    // UTF-8 sem metacaracteres permanece sem aspas
+    assert_eq!(
+        super::text::quote_completed_path("Documentação/"),
+        "Documentação/"
+    );
+    assert_eq!(
+        super::text::quote_completed_path("a$b`x`.txt"),
+        "'a$b`x`.txt'"
+    );
 }

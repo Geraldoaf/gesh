@@ -2,6 +2,11 @@
 name = "gesh"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive line editor and smart suggestion layer over Bash"
+categories = ["command-line-utilities", "text-editors", "command-line-interface"]
+keywords = ["bash", "shell", "line-editor", "autosuggest", "completion"]
 
 [[bin]]
 name = "gesh"

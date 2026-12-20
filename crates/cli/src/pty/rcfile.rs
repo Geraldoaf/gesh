@@ -22,9 +22,8 @@ impl Drop for TempRcFile {
 fn current_uid_or_pid() -> u32 {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(meta) = std::fs::metadata("/proc/self") {
-            return meta.uid();
+        if let Some(uid) = gesh_engine::fs_util::current_euid() {
+            return uid;
         }
     }
     std::process::id()
@@ -82,7 +81,6 @@ pub(super) fn generate_osc_token() -> std::io::Result<String> {
     Ok(out)
 }
 
-
 pub(super) fn write_temp_rcfile_with_token(token: &str) -> std::io::Result<TempRcFile> {
     let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
     let xdg_data = std::env::var("XDG_DATA_HOME").ok();
@@ -101,7 +99,10 @@ pub(super) fn write_temp_rcfile_in(dir: &Path) -> std::io::Result<TempRcFile> {
     write_temp_rcfile_in_with_token(dir, None)
 }
 
-pub(super) fn write_temp_rcfile_in_with_token(dir: &Path, token: Option<&str>) -> std::io::Result<TempRcFile> {
+pub(super) fn write_temp_rcfile_in_with_token(
+    dir: &Path,
+    token: Option<&str>,
+) -> std::io::Result<TempRcFile> {
     static RC_SEQ: AtomicU64 = AtomicU64::new(0);
     ensure_private_dir(dir)?;
 
@@ -135,7 +136,7 @@ pub(super) fn write_temp_rcfile_in_with_token(dir: &Path, token: Option<&str>) -
 
     let content = format!(
         r#"# Wrapper rcfile gerado pelo gesh
-{token_line}if [[ -f "$HOME/.bashrc" ]]; then
+if [[ -f "$HOME/.bashrc" ]]; then
   # Evita carregar o ble.sh antigo quando rodando dentro do gesh
   if command grep -qE 'blesh/ble\.sh|ble-attach' "$HOME/.bashrc" 2>/dev/null; then
     source <(command sed -E '/blesh\/ble\.sh|ble-attach/c\:' "$HOME/.bashrc")
@@ -143,7 +144,7 @@ pub(super) fn write_temp_rcfile_in_with_token(dir: &Path, token: Option<&str>) -
     source "$HOME/.bashrc"
   fi
 fi
-{INIT_BASH}
+{token_line}{INIT_BASH}
 unset _GESH_OSC_TOKEN
 command rm -f -- "${{BASH_SOURCE[0]}}" 2>/dev/null || true
 "#

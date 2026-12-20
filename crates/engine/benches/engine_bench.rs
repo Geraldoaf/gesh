@@ -56,7 +56,8 @@ fn build_synthetic_dataset() -> Dataset {
     // while most of the 500 `cd` entries point to non-existent directories.
     let valid_cd_count = 15usize;
     for i in 0..valid_cd_count {
-        fs::create_dir_all(pwd_path.join(format!("valid_dir_{i:02}"))).expect("create valid subdir");
+        fs::create_dir_all(pwd_path.join(format!("valid_dir_{i:02}")))
+            .expect("create valid subdir");
     }
 
     // Build ~8,000 unique commands across categories:
@@ -76,7 +77,11 @@ fn build_synthetic_dataset() -> Dataset {
     let cargo_subs = ["build", "test", "check", "clippy", "run"];
     for i in 0..1500 {
         let sub = cargo_subs[i % cargo_subs.len()];
-        cmds.push(format!("cargo {sub} -p pkg_{:03} --features feat_{}", i % 200, i % 15));
+        cmds.push(format!(
+            "cargo {sub} -p pkg_{:03} --features feat_{}",
+            i % 200,
+            i % 15
+        ));
     }
 
     let c_verbs = ["cat", "cp", "curl", "cmake", "chmod"];
@@ -108,7 +113,11 @@ fn build_synthetic_dataset() -> Dataset {
             0
         } else if idx < 500 {
             // Remaining `cd` commands spread across nearby & other directories
-            if idx % 5 == 0 { 0 } else { (idx % (dirs_count - 1)) + 1 }
+            if idx % 5 == 0 {
+                0
+            } else {
+                (idx % (dirs_count - 1)) + 1
+            }
         } else {
             idx % dirs_count
         };
@@ -190,7 +199,14 @@ fn report_stats(name: &str, mut samples: Vec<Duration>, extra: &str) {
     );
 }
 
-fn bench_suggest(engine: &Engine, pwd: &str, prefix: &str, now_secs: u64, iters: usize, name: &str) {
+fn bench_suggest(
+    engine: &Engine,
+    pwd: &str,
+    prefix: &str,
+    now_secs: u64,
+    iters: usize,
+    name: &str,
+) {
     // Warmup
     for _ in 0..10 {
         black_box(engine.suggest_at(pwd, prefix, now_secs, 10));
@@ -216,7 +232,8 @@ fn main() {
     );
 
     // (d) startup_load: loading 50,000 JSONL events from disk via Engine::open
-    let _ = black_box(Engine::open(ds.db_path.clone(), EngineConfig::default()).expect("warmup open"));
+    let _ =
+        black_box(Engine::open(ds.db_path.clone(), EngineConfig::default()).expect("warmup open"));
     let load_iters = 5;
     let mut load_samples = Vec::with_capacity(load_iters);
     let mut engine_opt = None;
@@ -233,18 +250,32 @@ fn main() {
 
     bench_suggest(&engine, &ds.pwd, "c", ds.now_secs, 200, "suggest_1char");
     bench_suggest(&engine, &ds.pwd, "cd ", ds.now_secs, 200, "suggest_cd_many");
-    bench_suggest(&engine, &ds.pwd, "cargo ", ds.now_secs, 200, "suggest_typical");
-    report_stats("startup_load", load_samples, &format!("(global={global_cnt})"));
+    bench_suggest(
+        &engine,
+        &ds.pwd,
+        "cargo ",
+        ds.now_secs,
+        200,
+        "suggest_typical",
+    );
+    report_stats(
+        "startup_load",
+        load_samples,
+        &format!("(global={global_cnt})"),
+    );
 
     // (e) startup_load_snapshot: loading 50,000 events consolidated into snapshot.bin
     engine.compact().expect("compact snapshot");
-    let _ = black_box(Engine::open(ds.db_path.clone(), EngineConfig::default()).expect("warmup snap open"));
+    let _ = black_box(
+        Engine::open(ds.db_path.clone(), EngineConfig::default()).expect("warmup snap open"),
+    );
     let snap_iters = 20;
     let mut snap_samples = Vec::with_capacity(snap_iters);
     let mut snap_global = 0;
     for _ in 0..snap_iters {
         let t0 = Instant::now();
-        let eng = Engine::open(ds.db_path.clone(), EngineConfig::default()).expect("Engine::open snapshot");
+        let eng = Engine::open(ds.db_path.clone(), EngineConfig::default())
+            .expect("Engine::open snapshot");
         let dt = t0.elapsed();
         snap_global = eng.global_command_count();
         black_box(snap_global);

@@ -1,5 +1,14 @@
 # Integração do gesh com o Bash (OSC 7/133/1337, controle de echo, gesh_add_path e gesh_env)
 
+# gesh requer Bash >= 4.4: declare -gA (4.2), [[ -v ]] (4.2), mapfile (4.0) e PS0 (4.4).
+# O /bin/bash nativo do macOS é 3.2 e não suporta este script.
+if ((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 404)); then
+  printf 'gesh: este script requer Bash >= 4.4 (bash atual: %s).\n' "$BASH_VERSION" >&2
+  printf 'gesh: no macOS, instale um Bash novo e deixe-o antes de /bin no PATH:\n' >&2
+  printf 'gesh:   brew install bash   # depois abra um novo terminal e rode "gesh" de novo\n' >&2
+  return 1 2>/dev/null || exit 1
+fi
+
 if [[ -z "${_GESH_ENV_HELPERS_LOADED:-}" ]]; then
   _GESH_ENV_HELPERS_LOADED=1
   readonly _GESH_REAL_BIN="${GESH_BIN:-gesh}"
@@ -23,13 +32,14 @@ if [[ -z "${_GESH_ENV_HELPERS_LOADED:-}" ]]; then
   }
 
   __gesh_env_is_forbidden_key() {
-    case "$1" in
+    case "${1^^}" in
       _GESH_*|GESH_*|BASH_FUNC_*|LD_*|DYLD_*|\
       HOME|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_RUNTIME_DIR|XDG_STATE_HOME|\
       ZDOTDIR|TMPDIR|PATH|CDPATH|FPATH|\
       BASH_ENV|ENV|BASH|PROMPT_COMMAND|PROMPT_DIRTRIM|PS0|PS1|PS2|PS3|PS4|\
       IFS|SHELLOPTS|BASHOPTS|GLOBIGNORE|EXECIGNORE|\
       HISTFILE|HISTCONTROL|HISTIGNORE|\
+      NODE_OPTIONS|PYTHONPATH|RUBYOPT|PERL5OPT|\
       GLIBC_TUNABLES|GCONV_PATH|HOSTALIASES)
         return 0
         ;;
@@ -503,6 +513,22 @@ if [[ -n "${GESH_ACTIVE:-}" && -z "${_GESH_HOOK_INSTALLED:-}" ]]; then
   export -n _GESH_TOK 2>/dev/null || true
   unset _GESH_OSC_TOKEN
 
+  # U8: garante o eco do terminal de volta quando o bash termina dentro do gesh,
+  # mesmo que o processo morra com o eco desligado (`stty -echo` em __gesh_precmd).
+  __gesh_restore_echo() {
+    stty echo </dev/tty 2>/dev/null || stty echo 2>/dev/null || true
+  }
+  __gesh_restore_echo_and_signal() {
+    local sig="$1"
+    __gesh_restore_echo
+    trap - "$sig"
+    kill -s "$sig" "$$" 2>/dev/null
+    exit 128
+  }
+  trap '__gesh_restore_echo' EXIT
+  trap '__gesh_restore_echo_and_signal HUP' HUP
+  trap '__gesh_restore_echo_and_signal TERM' TERM
+
   __gesh_urlencode_path() {
     local LC_ALL=C
     local input="$1"
@@ -524,8 +550,13 @@ if [[ -n "${GESH_ACTIVE:-}" && -z "${_GESH_HOOK_INSTALLED:-}" ]]; then
     printf '%s' "$out"
   }
 
+  _GESH_LAST_EXIT=0
+  __gesh_capture_exit() {
+    _GESH_LAST_EXIT=$?
+  }
+
   __gesh_precmd() {
-    local exit_code=$?
+    local exit_code="${_GESH_LAST_EXIT:-$?}"
     local safe_host="${HOSTNAME:-localhost}"
     safe_host="${safe_host//[^A-Za-z0-9._-]/}"
     if [[ -z "$safe_host" ]]; then
@@ -567,10 +598,22 @@ if [[ -n "${GESH_ACTIVE:-}" && -z "${_GESH_HOOK_INSTALLED:-}" ]]; then
     fi
   }
 
-  if [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="${PROMPT_COMMAND}; __gesh_wrap_prompt"
+  if declare -p PROMPT_COMMAND 2>/dev/null | command grep -q '^declare -a '; then
+    PROMPT_COMMAND=("__gesh_capture_exit" "${PROMPT_COMMAND[@]}" "__gesh_wrap_prompt")
+  elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
+    # Remove `;`, espaços e quebras finais para não gerar `;;` (syntax error)
+    local _gesh_pc="${PROMPT_COMMAND}"
+    while [[ "$_gesh_pc" == *$'\n' || "$_gesh_pc" == *' ' || "$_gesh_pc" == *$'\t' || "$_gesh_pc" == *';' ]]; do
+      _gesh_pc="${_gesh_pc%?}"
+    done
+    if [[ -n "$_gesh_pc" ]]; then
+      PROMPT_COMMAND="__gesh_capture_exit; ${_gesh_pc}; __gesh_wrap_prompt"
+    else
+      PROMPT_COMMAND="__gesh_capture_exit; __gesh_wrap_prompt"
+    fi
+    unset _gesh_pc
   else
-    PROMPT_COMMAND="__gesh_wrap_prompt"
+    PROMPT_COMMAND="__gesh_capture_exit; __gesh_wrap_prompt"
   fi
 
   # Emite uma vez no startup aliases e funções do shell via OSC 1337 (limitado a 2000 nomes)

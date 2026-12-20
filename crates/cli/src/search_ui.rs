@@ -1,5 +1,5 @@
-use gesh_engine::{Engine, SearchScope, Suggestion};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use gesh_engine::{Engine, SearchScope, Suggestion};
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
 
@@ -258,8 +258,8 @@ fn sanitize_and_truncate(s: &str, max_w: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::{SearchAction, SearchUi};
-    use gesh_engine::{config::EngineConfig, Engine, SearchScope};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use gesh_engine::{config::EngineConfig, Engine, SearchScope};
 
     fn test_engine() -> Engine {
         let mut engine = Engine::in_memory(EngineConfig::default());

@@ -4,10 +4,12 @@ mod snapshot;
 mod tests;
 
 use crate::dir_tree::DirTree;
-use crate::fs_util::{ensure_private_dir, metadata_file_id, open_private_append, open_unique_temp_file};
+use crate::fs_util::{
+    ensure_private_dir, metadata_file_id, open_private_append, open_unique_temp_file,
+};
 use crate::markov::MarkovTable;
 use serde::{Deserialize, Serialize};
-use snapshot::{decode_snapshot_v3, serialize_snapshot_v3};
+use snapshot::{decode_snapshot_v4, serialize_snapshot_v4};
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
@@ -22,6 +24,7 @@ const AUTO_COMPACT_THRESHOLD_BYTES: u64 = 256 * 1024;
 pub struct PreparedSnapshot {
     pub snapshot_path: PathBuf,
     pub bytes: Vec<u8>,
+    pub wal_offset: u64,
 }
 
 /// Evento persistido em disco (formato JSONL append-only).
@@ -48,7 +51,7 @@ struct HistoryEventBorrow<'a> {
 }
 
 /// Gerencia persistência append-only em `~/.local/share/gesh/events.jsonl`
-/// e compactação em snapshot binário v3 (`snapshot.bin`).
+/// e compactação em snapshot binário v4 (`snapshot.bin`).
 #[derive(Debug)]
 pub struct Storage {
     path: PathBuf,
@@ -56,8 +59,10 @@ pub struct Storage {
     append_file: Option<File>,
     dir_created: bool,
     snapshot_wal_offset: u64,
+    pending_wal_offset: Option<u64>,
     wal_size_bytes: u64,
     wal_file_id: Option<(u64, u64)>,
+    discarded_wal_lines: u64,
 }
 
 impl Clone for Storage {
@@ -68,8 +73,10 @@ impl Clone for Storage {
             append_file: None,
             dir_created: self.dir_created,
             snapshot_wal_offset: self.snapshot_wal_offset,
+            pending_wal_offset: None,
             wal_size_bytes: self.wal_size_bytes,
             wal_file_id: None,
+            discarded_wal_lines: self.discarded_wal_lines,
         }
     }
 }
@@ -83,9 +90,26 @@ impl Storage {
             append_file: None,
             dir_created: false,
             snapshot_wal_offset: 0,
+            pending_wal_offset: None,
             wal_size_bytes: 0,
             wal_file_id: None,
+            discarded_wal_lines: 0,
         }
+    }
+
+    pub fn discarded_wal_lines(&self) -> u64 {
+        self.discarded_wal_lines
+    }
+
+    pub fn confirm_prepared_snapshot(&mut self, snap: &PreparedSnapshot) {
+        if self.pending_wal_offset == Some(snap.wal_offset) {
+            self.snapshot_wal_offset = snap.wal_offset;
+            self.pending_wal_offset = None;
+        }
+    }
+
+    pub fn abort_pending_snapshot(&mut self) {
+        self.pending_wal_offset = None;
     }
 
     pub fn default_path() -> PathBuf {
@@ -180,8 +204,9 @@ impl Storage {
         let mut loaded_count = 0usize;
         let mut replay_from = 0u64;
 
+        self.pending_wal_offset = None;
         if let Ok(snap_bytes) = fs::read(&self.snapshot_path) {
-            if let Some(decoded) = decode_snapshot_v3(&snap_bytes, wal_file_len, markov.is_some()) {
+            if let Some(decoded) = decode_snapshot_v4(&snap_bytes, wal_file_len, markov.is_some()) {
                 *tree = decoded.tree;
                 if let (Some(dst), Some(src)) = (markov.as_deref_mut(), decoded.markov) {
                     *dst = src;
@@ -218,19 +243,37 @@ impl Storage {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<HistoryEventBorrow<'_>>(trimmed) {
-                let next_id = if ev.pwd.is_empty() {
-                    tree.record_global_only_with_id(&ev.cmd, ev.ts, ev.exit)
-                } else {
-                    tree.record_with_id(&ev.pwd, &ev.cmd, ev.ts, ev.exit)
-                };
-                if let (Some(m), Some(prev)) = (markov.as_deref_mut(), ev.prev.as_deref()) {
-                    if !prev.is_empty() {
-                        let prev_id = tree.interner_mut().intern(prev);
-                        m.record(&ev.pwd, prev_id, next_id, ev.ts, ev.exit);
+            match serde_json::from_str::<HistoryEventBorrow<'_>>(trimmed) {
+                Ok(ev) => {
+                    let trimmed_cmd = ev.cmd.trim();
+                    if ev.cmd.starts_with(' ')
+                        || trimmed_cmd.is_empty()
+                        || crate::scrub::contains_secret(trimmed_cmd)
+                    {
+                        continue;
                     }
+                    let mut pwd_buf = String::new();
+                    let pwd = crate::dir_tree::canonical_pwd(&ev.pwd, &mut pwd_buf);
+                    let next_id = if pwd.is_empty() {
+                        tree.record_global_only_with_id(trimmed_cmd, ev.ts, ev.exit)
+                    } else {
+                        tree.record_with_id(pwd, trimmed_cmd, ev.ts, ev.exit)
+                    };
+                    if let (Some(m), Some(prev)) = (markov.as_deref_mut(), ev.prev.as_deref()) {
+                        let prev_trimmed = prev.trim();
+                        if !prev.starts_with(' ')
+                            && !prev_trimmed.is_empty()
+                            && !crate::scrub::contains_secret(prev_trimmed)
+                        {
+                            let prev_id = tree.interner_mut().intern(prev_trimmed);
+                            m.record(pwd, prev_id, next_id, ev.ts, ev.exit);
+                        }
+                    }
+                    loaded_count += 1;
                 }
-                loaded_count += 1;
+                Err(_) => {
+                    self.discarded_wal_lines = self.discarded_wal_lines.saturating_add(1);
+                }
             }
         }
 
@@ -251,13 +294,22 @@ impl Storage {
             }
             Err(err) => return Err(err),
         };
+        if self.wal_file_id.is_some() && stat_id != self.wal_file_id {
+            // WAL substituído por outro processo: retorna 0 sem atualizar wal_file_id
+            // para que `check_wal_replaced()` continue detectando a troca.
+            return Ok(0);
+        }
         self.wal_file_id = stat_id;
         if file_len <= self.wal_size_bytes {
             return Ok(0);
         }
 
         let mut file = fs::File::open(&self.path)?;
-        self.wal_file_id = metadata_file_id(&file.metadata()?);
+        let opened_id = metadata_file_id(&file.metadata()?);
+        if self.wal_file_id.is_some() && opened_id != self.wal_file_id {
+            return Ok(0);
+        }
+        self.wal_file_id = opened_id;
         if self.wal_size_bytes > 0 {
             file.seek(SeekFrom::Start(self.wal_size_bytes))?;
         }
@@ -282,9 +334,14 @@ impl Storage {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<HistoryEventBorrow<'_>>(trimmed) {
-                on_event(&ev.pwd, ev.prev.as_deref(), &ev.cmd, ev.ts, ev.exit);
-                count += 1;
+            match serde_json::from_str::<HistoryEventBorrow<'_>>(trimmed) {
+                Ok(ev) => {
+                    on_event(&ev.pwd, ev.prev.as_deref(), &ev.cmd, ev.ts, ev.exit);
+                    count += 1;
+                }
+                Err(_) => {
+                    self.discarded_wal_lines = self.discarded_wal_lines.saturating_add(1);
+                }
             }
         }
 
@@ -299,7 +356,10 @@ impl Storage {
 
         let file = self.ensure_append_file()?;
         file.write_all(&buf)?;
-        self.wal_size_bytes = self.wal_size_bytes.saturating_add(buf.len() as u64);
+        // fstat após cada anexo para manter wal_size_bytes sincronizado mesmo com escritores concorrentes.
+        let meta = file.metadata()?;
+        self.wal_file_id = metadata_file_id(&meta);
+        self.wal_size_bytes = meta.len();
         Ok(())
     }
 
@@ -308,7 +368,7 @@ impl Storage {
         self.compact_full(tree, None)
     }
 
-    /// Versão completa de `compact` incluindo transições de Markov na versão 3 do snapshot.
+    /// Versão completa de `compact` incluindo transições de Markov na versão 4 do snapshot.
     pub fn compact_full(
         &mut self,
         tree: &DirTree,
@@ -316,32 +376,38 @@ impl Storage {
     ) -> std::io::Result<()> {
         self.ensure_parent_dir()?;
         let wal_offset = self.current_wal_offset()?;
-        let bytes = serialize_snapshot_v3(wal_offset, tree, markov)?;
+        let bytes = serialize_snapshot_v4(wal_offset, tree, markov)?;
         let snap = PreparedSnapshot {
             snapshot_path: self.snapshot_path.clone(),
             bytes,
+            wal_offset,
         };
         write_prepared_snapshot(&snap)?;
         self.snapshot_wal_offset = wal_offset;
+        self.pending_wal_offset = None;
         Ok(())
     }
 
-    /// Prepara um snapshot v3 em memória quando o delta do WAL exceder 256 KB, sem gravar em disco.
-    pub fn prepare_auto_compact_v3(
+    /// Prepara um snapshot v4 em memória quando o delta do WAL exceder 256 KB, sem gravar em disco.
+    /// `snapshot_wal_offset` só avança quando `confirm_prepared_snapshot` for chamado.
+    pub fn prepare_auto_compact_v4(
         &mut self,
         tree: &DirTree,
         markov: Option<&MarkovTable>,
     ) -> std::io::Result<Option<PreparedSnapshot>> {
-        if self.wal_bytes_since_snapshot() <= AUTO_COMPACT_THRESHOLD_BYTES {
+        if self.pending_wal_offset.is_some()
+            || self.wal_bytes_since_snapshot() <= AUTO_COMPACT_THRESHOLD_BYTES
+        {
             return Ok(None);
         }
         self.ensure_parent_dir()?;
         let wal_offset = self.current_wal_offset()?;
-        let bytes = serialize_snapshot_v3(wal_offset, tree, markov)?;
-        self.snapshot_wal_offset = wal_offset;
+        let bytes = serialize_snapshot_v4(wal_offset, tree, markov)?;
+        self.pending_wal_offset = Some(wal_offset);
         Ok(Some(PreparedSnapshot {
             snapshot_path: self.snapshot_path.clone(),
             bytes,
+            wal_offset,
         }))
     }
 
@@ -386,8 +452,11 @@ impl Storage {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(ev) = serde_json::from_str::<HistoryEvent>(trimmed) {
-                events.push(ev);
+            match serde_json::from_str::<HistoryEvent>(trimmed) {
+                Ok(ev) => events.push(ev),
+                Err(_) => {
+                    self.discarded_wal_lines = self.discarded_wal_lines.saturating_add(1);
+                }
             }
         }
 
@@ -423,6 +492,7 @@ impl Storage {
         self.wal_size_bytes = new_len;
         self.wal_file_id = metadata_file_id(&meta);
         self.snapshot_wal_offset = 0;
+        self.pending_wal_offset = None;
         if self.snapshot_path.exists() {
             let _ = fs::remove_file(&self.snapshot_path);
         }
@@ -491,8 +561,15 @@ impl Storage {
             self.ensure_parent_dir()?;
             let file = open_private_append(&self.path)?;
             let meta = file.metadata()?;
+            let new_id = metadata_file_id(&meta);
+            if let (Some(prev), Some(curr)) = (self.wal_file_id, new_id) {
+                if prev != curr {
+                    self.snapshot_wal_offset = 0;
+                    self.pending_wal_offset = None;
+                }
+            }
             self.wal_size_bytes = meta.len();
-            self.wal_file_id = metadata_file_id(&meta);
+            self.wal_file_id = new_id;
             self.append_file = Some(file);
         }
         Ok(self.append_file.as_mut().unwrap())

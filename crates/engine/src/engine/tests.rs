@@ -1,8 +1,8 @@
-use super::*;
 use super::suggest::source_rank;
+use super::*;
+use crate::score::is_valid_cd_for_pwd_with_home;
 use crate::score::{compute_score, path_validity_factor};
 use crate::storage::write_prepared_snapshot;
-use crate::score::is_valid_cd_for_pwd_with_home;
 use std::collections::HashMap;
 
 struct TestRng(u64);
@@ -653,6 +653,13 @@ fn strict_dir_default_isolates_directory_tree_from_global() {
     assert!(engine
         .suggest_at("/home/user/ble", "ca", now, 10)
         .is_empty());
+    // Consultas fuzzy reais que só casam com comandos de outro diretório
+    assert!(engine
+        .suggest_at("/home/user/ble", "clea", now, 10)
+        .is_empty());
+    assert!(engine
+        .suggest_at("/home/user/ble", "cat fst", now, 10)
+        .is_empty());
     assert_eq!(
         engine.suggest_at("/home/user/ble", "l", now, 10)[0].command,
         "ls"
@@ -945,17 +952,154 @@ fn search_ascii_fast_path_and_unicode_fallback() {
     engine.record_at("/proj", "cargo clippy --all-targets", 200, 0);
     engine.record_at("/proj", "echo Olá_Mundo", 300, 0);
 
-    // Exact ASCII case-insensitive substring beats multi-token scatter
-    let ascii_res = engine.search("/proj", "CARGO TEST", SearchScope::Global, 5);
+    // Exact ASCII case-insensitive substring beats multi-token scatter (lowercase query = insensitive)
+    let ascii_res = engine.search("/proj", "cargo test", SearchScope::Global, 5);
     assert_eq!(ascii_res.len(), 1);
     assert_eq!(ascii_res[0].command, "Cargo Test --Workspace");
 
-    let multi_tok = engine.search("/proj", "CARGO ALL", SearchScope::Global, 5);
+    let multi_tok = engine.search("/proj", "cargo all", SearchScope::Global, 5);
     assert_eq!(multi_tok.len(), 1);
     assert_eq!(multi_tok[0].command, "cargo clippy --all-targets");
 
-    // Non-ASCII fallback works case-insensitively
-    let unicode_res = engine.search("/proj", "OLÁ", SearchScope::Global, 5);
+    // Smart-case: qualquer maiúscula torna a busca sensível a caixa
+    assert_eq!(
+        engine
+            .search("/proj", "Cargo Test", SearchScope::Global, 5)
+            .len(),
+        1
+    );
+    assert!(engine
+        .search("/proj", "cargo tesT", SearchScope::Global, 5)
+        .is_empty());
+
+    // Non-ASCII fallback works case-insensitively for lowercase queries
+    let unicode_res = engine.search("/proj", "olá", SearchScope::Global, 5);
     assert_eq!(unicode_res.len(), 1);
     assert_eq!(unicode_res[0].command, "echo Olá_Mundo");
+}
+
+#[test]
+fn min_command_len_counts_chars_not_bytes() {
+    let cfg = EngineConfig {
+        min_command_len: 4,
+        ..Default::default()
+    };
+    let mut engine = Engine::in_memory(cfg);
+    // 3 caracteres / 6 bytes -> não deve registrar
+    engine.record_at("/proj", "çáø", 100, 0);
+    assert_eq!(engine.stats().unique_commands, 0);
+    // 4 caracteres / 8 bytes -> deve registrar
+    engine.record_at("/proj", "çáøœ", 101, 0);
+    assert_eq!(engine.stats().unique_commands, 1);
+}
+
+#[test]
+fn ignorespace_prev_cmd_is_not_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig {
+        min_command_len: 2,
+        scrub_secrets: true,
+        ..Default::default()
+    };
+    let wal_path = dir.path().join("events.jsonl");
+    let mut engine = Engine::open(wal_path.clone(), cfg).unwrap();
+    engine.record_with_prev("/proj", Some(" hidden_secret_cmd"), "ls -la", 0);
+    let wal = std::fs::read_to_string(&wal_path).unwrap();
+    assert!(!wal.contains("hidden_secret_cmd"));
+    assert!(wal.contains("ls -la"));
+}
+
+#[test]
+fn reload_tail_applies_the_same_filters_as_record() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = EngineConfig {
+        min_command_len: 2,
+        scrub_secrets: true,
+        ..Default::default()
+    };
+    let wal_path = dir.path().join("events.jsonl");
+    let mut engine = Engine::open(wal_path.clone(), cfg).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)
+            .unwrap();
+        writeln!(f, r#"{{"ts":1,"pwd":"/p","cmd":"x","exit":0}}"#).unwrap();
+        writeln!(f, r#"{{"ts":2,"pwd":"/p","cmd":" hidden_cmd","exit":0}}"#).unwrap();
+        writeln!(
+            f,
+            r#"{{"ts":3,"pwd":"/p","cmd":"export API_SECRET=topsecret","exit":0}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"ts":4,"pwd":"/p","cmd":"cargo check","exit":0,"prev":" hidden_prev"}}"#
+        )
+        .unwrap();
+    }
+    engine.reload_tail().unwrap();
+    assert_eq!(engine.stats().unique_commands, 1);
+    let found = engine.search("/p", "cargo check", SearchScope::Global, 5);
+    assert_eq!(found.len(), 1);
+    assert!(engine
+        .search("/p", "hidden_cmd", SearchScope::Global, 5)
+        .is_empty());
+    assert!(engine
+        .search("/p", "hidden_prev", SearchScope::Global, 5)
+        .is_empty());
+    assert!(engine
+        .search("/p", "topsecret", SearchScope::Global, 5)
+        .is_empty());
+}
+
+#[test]
+fn normalize_pwd_resolves_parent_dir_and_empty() {
+    let mut buf = String::new();
+    assert_eq!(crate::dir_tree::canonical_pwd("", &mut buf), "");
+    assert_eq!(
+        crate::dir_tree::canonical_pwd("/a/b/../c", &mut buf),
+        "/a/c"
+    );
+    assert_eq!(
+        crate::dir_tree::canonical_pwd("/proj/./a//", &mut buf),
+        "/proj/a"
+    );
+    assert_eq!(crate::dir_tree::canonical_pwd("/a/../../b", &mut buf), "/b");
+}
+
+#[test]
+fn markov_dir_transitions_share_canonical_pwd() {
+    let cfg = EngineConfig {
+        strict_dir: true,
+        ..Default::default()
+    };
+    let mut engine = Engine::in_memory(cfg);
+    engine.record_with_prev("/proj/a/", Some("git add ."), "git commit -m ok", 0);
+    engine.record_with_prev("/proj/./a//", Some("git add ."), "git status", 0);
+
+    let res = engine.suggest_at_with_prev("/proj/a", Some("git add ."), "g", unix_now(), 10);
+    assert!(res.iter().any(|s| s.command == "git commit -m ok"));
+    assert!(res.iter().any(|s| s.command == "git status"));
+}
+
+#[test]
+fn recent_and_search_top_k_limit_and_tie_order() {
+    let mut engine = Engine::in_memory(EngineConfig::default());
+    for i in 0..200u64 {
+        engine.record_at("/proj", &format!("echo cmd_{i:03}"), 1_000 + i, 0);
+    }
+
+    let rec = engine.recent("/proj", 4);
+    assert_eq!(rec.len(), 4);
+    assert_eq!(rec[0].command, "echo cmd_199");
+    assert_eq!(rec[3].command, "echo cmd_196");
+
+    let srch = engine.search("/proj", "echo cmd_", SearchScope::Global, 5);
+    assert_eq!(srch.len(), 5);
+    assert_eq!(srch[0].command, "echo cmd_199");
+
+    let all = engine.search("/proj", "echo cmd_", SearchScope::Global, 250);
+    assert_eq!(all.len(), 200);
 }

@@ -62,9 +62,10 @@ fn read_stdin_bytes(stdin_override: Option<&[u8]>, context: &str) -> Result<Vec<
 }
 
 fn read_dotenv_file(path: &str) -> Result<Vec<(String, String)>, CliError> {
+    let safe_path = sanitize_terminal_path(Path::new(path));
     let raw = fs::read_to_string(path)
-        .map_err(|err| CliError::Runtime(format!("Erro ao ler '{path}': {err}")))?;
-    parse_dotenv(&raw).map_err(|err| CliError::Runtime(format!("Erro em '{path}': {err}")))
+        .map_err(|err| CliError::Runtime(format!("Erro ao ler '{safe_path}': {err}")))?;
+    parse_dotenv(&raw).map_err(|err| CliError::Runtime(format!("Erro em '{safe_path}': {err}")))
 }
 
 fn parse_single_profile_arg(
@@ -263,9 +264,7 @@ fn cmd_save(
         } else if !end_of_flags && arg == "--from" {
             i += 1;
             let Some(path) = args.get(i) else {
-                return Err(CliError::Usage(
-                    "Faltou caminho após `--from`.".to_string(),
-                ));
+                return Err(CliError::Usage("Faltou caminho após `--from`.".to_string()));
             };
             from_file = Some(path.clone());
         } else if !end_of_flags && arg.starts_with("--from=") {
@@ -322,8 +321,12 @@ fn cmd_save(
 }
 
 fn cmd_use(args: &[String], envs_dir: &Path, out: &mut Out<'_>) -> Result<(), CliError> {
-    let Some((profile, shell)) =
-        parse_single_profile_arg(args, "env use", "Uso: gesh env use [--shell] <perfil>", true)?
+    let Some((profile, shell)) = parse_single_profile_arg(
+        args,
+        "env use",
+        "Uso: gesh env use [--shell] <perfil>",
+        true,
+    )?
     else {
         return Ok(());
     };

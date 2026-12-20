@@ -72,6 +72,7 @@ pub struct PathCandidate {
     pub display: String,
     pub replacement: String,
     pub is_dir: bool,
+    pub is_command: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,11 +118,7 @@ pub fn complete_path(buffer: &str, cursor: usize, pwd: &str) -> Option<String> {
 
 /// Completion detalhado estilo Zsh (`cd d/p/b` -> `cd Documentos/Projetos/ble/`)
 /// com smart-case (tudo minúsculo = case-insensitive; qualquer maiúscula = case-sensitive).
-pub fn complete_path_detailed(
-    buffer: &str,
-    cursor: usize,
-    pwd: &str,
-) -> Option<CompletionResult> {
+pub fn complete_path_detailed(buffer: &str, cursor: usize, pwd: &str) -> Option<CompletionResult> {
     let home = std::env::var("HOME").ok();
     complete_path_detailed_with_home(buffer, cursor, pwd, home.as_deref())
 }
@@ -154,6 +151,7 @@ pub(crate) fn complete_path_detailed_with_home(
                         display: "~/".to_string(),
                         replacement: "~/".to_string(),
                         is_dir: true,
+                        is_command: false,
                     }],
                 });
             }
@@ -248,8 +246,8 @@ pub(crate) fn complete_path_detailed_with_home(
         Some(idx) => &token[..=idx],
         None => "",
     };
-    let show_leaf_only = active_dirs.len() == 1
-        && dir_prefix_with_slash(&active_dirs[0].rep_path) == token_dir_part;
+    let show_leaf_only =
+        active_dirs.len() == 1 && dir_prefix_with_slash(&active_dirs[0].rep_path) == token_dir_part;
 
     let mut candidates: Vec<PathCandidate> = Vec::new();
 
@@ -267,6 +265,7 @@ pub(crate) fn complete_path_detailed_with_home(
                     display,
                     replacement: rep,
                     is_dir: true,
+                    is_command: false,
                 });
                 if candidates.len() >= MAX_CANDIDATES {
                     break;
@@ -333,6 +332,7 @@ pub(crate) fn complete_path_detailed_with_home(
                     display,
                     replacement: rep,
                     is_dir,
+                    is_command: false,
                 });
                 if candidates.len() >= MAX_CANDIDATES {
                     break;
@@ -730,7 +730,10 @@ mod tests {
         let res = complete_path_detailed("cat con", 7, tmp.path()).unwrap();
         assert_eq!(res.candidates.len(), 2);
         assert_eq!(res.common_replacement.as_deref(), Some("config_"));
-        assert_eq!(complete_path("cat con", 7, tmp.path()).as_deref(), Some("fig_"));
+        assert_eq!(
+            complete_path("cat con", 7, tmp.path()).as_deref(),
+            Some("fig_")
+        );
 
         // Unique file adds trailing space in complete_path
         assert_eq!(
@@ -890,7 +893,14 @@ mod tests {
             .collect();
         assert_eq!(
             load_names,
-            vec![".env", ".env.staging", "app.env", "notes.txt", "bin/", "envs/"]
+            vec![
+                ".env",
+                ".env.staging",
+                "app.env",
+                "notes.txt",
+                "bin/",
+                "envs/"
+            ]
         );
 
         let gesh_env_load_inline = suggest_inline_paths("gesh_env load ", 14, tmp.path(), 10);
@@ -912,7 +922,14 @@ mod tests {
             .collect();
         assert_eq!(
             save_from_names,
-            vec![".env", ".env.staging", "app.env", "notes.txt", "bin/", "envs/"]
+            vec![
+                ".env",
+                ".env.staging",
+                "app.env",
+                "notes.txt",
+                "bin/",
+                "envs/"
+            ]
         );
     }
 }

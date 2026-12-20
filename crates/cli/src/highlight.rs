@@ -90,7 +90,6 @@ const BASH_BUILTINS: &[&str] = &[
     "caller",
     "case",
     "cd",
-    "clear",
     "command",
     "compgen",
     "complete",
@@ -135,7 +134,6 @@ const BASH_BUILTINS: &[&str] = &[
     "shift",
     "shopt",
     "source",
-    "sudo",
     "suspend",
     "test",
     "time",
@@ -152,6 +150,19 @@ const BASH_BUILTINS: &[&str] = &[
     "wait",
     "while",
 ];
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((lhs, _rhs)) = word.split_once('=') else {
+        return false;
+    };
+    let name = lhs.strip_suffix('+').unwrap_or(lhs);
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
 
 impl Highlighter {
     pub fn new() -> Self {
@@ -264,7 +275,7 @@ impl Highlighter {
             return true;
         }
         // Atribuição de variável de ambiente antes do comando (ex: FOO=bar cmd)
-        if word.contains('=') && !word.starts_with('=') && !word.starts_with('-') {
+        if is_env_assignment(word) {
             return true;
         }
         // Caminho relativo/absoluto (ex: ./script.sh, /usr/bin/ls, ~/bin/foo)
@@ -391,10 +402,13 @@ impl Highlighter {
         let mut expect_cmd = true;
 
         while i < len {
-            // Espaços
+            // Espaços (quebra de linha reinicia expect_cmd para destacar comandos na linha seguinte)
             if bytes[i].is_ascii_whitespace() {
                 let start = i;
                 while i < len && bytes[i].is_ascii_whitespace() {
+                    if bytes[i] == b'\n' {
+                        expect_cmd = true;
+                    }
                     i += 1;
                 }
                 out.push_str(&input[start..i]);
@@ -452,7 +466,7 @@ impl Highlighter {
             let token = &input[start..i];
 
             if expect_cmd {
-                if token.contains('=') && !token.starts_with('=') {
+                if is_env_assignment(token) {
                     // Env var assignment mantém expect_cmd = true para o próximo token
                     out.push_str("\x1b[36m");
                     out.push_str(token);
@@ -774,6 +788,26 @@ mod tests {
         assert_eq!(
             hl.highlight("~/bin/tool.sh ~/notes.txt ~/missing.txt", "/"),
             "\x1b[32m~/bin/tool.sh\x1b[0m \x1b[4m~/notes.txt\x1b[24m ~/missing.txt"
+        );
+    }
+
+    #[test]
+    fn is_valid_command_rejects_flags_with_equals_and_fake_builtins() {
+        let hl = Highlighter::new();
+        assert!(!hl.is_valid_command("--color=auto", "/"));
+        assert!(!hl.is_valid_command("-x=y", "/"));
+        assert!(!hl.is_valid_command("./dir=1/script.sh", "/"));
+        assert!(hl.is_valid_command("FOO=bar", "/"));
+        assert!(hl.is_valid_command("FOO+=bar", "/"));
+        assert!(!super::BASH_BUILTINS.contains(&"sudo"));
+        assert!(!super::BASH_BUILTINS.contains(&"clear"));
+        assert_eq!(
+            hl.highlight("--color=auto", "/"),
+            "\x1b[31m--color=auto\x1b[0m"
+        );
+        assert_eq!(
+            hl.highlight("FOO=bar echo ok", "/"),
+            "\x1b[36mFOO=bar\x1b[0m \x1b[32mecho\x1b[0m ok"
         );
     }
 }

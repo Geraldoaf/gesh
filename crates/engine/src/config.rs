@@ -21,7 +21,7 @@ pub struct EngineConfig {
     pub validate_cd_paths: bool,
     /// Número máximo padrão de sugestões retornadas.
     pub max_suggestions: usize,
-    /// Comandos muito curtos ou triviais ignorados no registro (tamanho mínimo).
+    /// Comandos muito curtos ou triviais ignorados no registro (tamanho mínimo em caracteres).
     pub min_command_len: usize,
     /// Se true, impede gravar comandos contendo tokens, senhas ou chaves de API.
     pub scrub_secrets: bool,
@@ -65,13 +65,138 @@ impl Default for EngineConfig {
     }
 }
 
+/// Chaves de nível superior reconhecidas em `config.toml` (espelha os campos de
+/// `EngineConfig`; o teste `known_keys_match_engine_config_fields` guarda a sincronia).
+const KNOWN_KEYS: &[&str] = &[
+    "weight_exact_dir",
+    "weight_nearby_dir",
+    "weight_global",
+    "error_penalty",
+    "half_life_secs",
+    "validate_cd_paths",
+    "max_suggestions",
+    "min_command_len",
+    "scrub_secrets",
+    "fuzzy_fallback",
+    "weight_markov",
+    "weight_stack",
+    "auto_cd",
+    "strict_dir",
+    "abbreviations",
+    "suffix_aliases",
+];
+
+fn sanitize_warn_text(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+fn is_valid_non_negative_float_key(key: &str, value: &toml::Value) -> bool {
+    if !matches!(
+        key,
+        "weight_exact_dir"
+            | "weight_nearby_dir"
+            | "weight_global"
+            | "error_penalty"
+            | "half_life_secs"
+            | "weight_markov"
+            | "weight_stack"
+    ) {
+        return true;
+    }
+    match value {
+        toml::Value::Float(f) => f.is_finite() && *f >= 0.0,
+        toml::Value::Integer(i) => *i >= 0,
+        _ => false,
+    }
+}
+
 impl EngineConfig {
     /// Carrega de um arquivo TOML; se não existir, retorna os padrões.
+    /// Chaves desconhecidas (erro de digitação) e valores inválidos são avisadas
+    /// no stderr e caem para o padrão individualmente, sem descartar o arquivo.
     pub fn load_or_default(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(err) => {
+                eprintln!(
+                    "gesh: aviso: erro ao ler {} ({}); usando configuração padrão.",
+                    sanitize_warn_text(&path.display().to_string()),
+                    err
+                );
+                return Self::default();
+            }
+        };
+        let table: toml::Table = match toml::from_str(&content) {
+            Ok(table) => table,
+            Err(err) => {
+                eprintln!(
+                    "gesh: aviso: {} inválido ({}); usando configuração padrão.",
+                    sanitize_warn_text(&path.display().to_string()),
+                    sanitize_warn_text(&err.to_string())
+                );
+                return Self::default();
+            }
+        };
+
+        let (filtered, unknown, invalid) = Self::filter_known_keys(table);
+        let safe_path = sanitize_warn_text(&path.display().to_string());
+        if !unknown.is_empty() {
+            let safe_keys: Vec<String> = unknown.iter().map(|k| sanitize_warn_text(k)).collect();
+            eprintln!(
+                "gesh: aviso: {safe_path} contém chaves desconhecidas (ignoradas): {}",
+                safe_keys.join(", ")
+            );
         }
+        if !invalid.is_empty() {
+            let safe_keys: Vec<String> = invalid.iter().map(|k| sanitize_warn_text(k)).collect();
+            eprintln!(
+                "gesh: aviso: {safe_path} contém valores inválidos (usando padrão): {}",
+                safe_keys.join(", ")
+            );
+        }
+
+        toml::Value::Table(filtered)
+            .try_into()
+            .unwrap_or_else(|err| {
+                eprintln!(
+                    "gesh: aviso: {safe_path} inválido ({}); usando configuração padrão.",
+                    sanitize_warn_text(&err.to_string())
+                );
+                Self::default()
+            })
+    }
+
+    /// Separa a tabela em (chaves válidas, desconhecidas, com valor inválido).
+    fn filter_known_keys(table: toml::Table) -> (toml::Table, Vec<String>, Vec<String>) {
+        let mut filtered = toml::Table::new();
+        let mut unknown = Vec::new();
+        let mut invalid = Vec::new();
+
+        for (key, value) in table {
+            if !KNOWN_KEYS.contains(&key.as_str()) {
+                unknown.push(key);
+                continue;
+            }
+            if !is_valid_non_negative_float_key(&key, &value) {
+                invalid.push(key);
+                continue;
+            }
+            let mut single = toml::Table::new();
+            single.insert(key.clone(), value.clone());
+            if toml::Value::Table(single)
+                .try_into::<EngineConfig>()
+                .is_ok()
+            {
+                filtered.insert(key, value);
+            } else {
+                invalid.push(key);
+            }
+        }
+
+        (filtered, unknown, invalid)
     }
 
     /// Retorna um template TOML comentado com todas as opções padrão.
@@ -155,5 +280,41 @@ mod tests {
         assert_eq!(parsed.strict_dir, def.strict_dir);
         assert!(parsed.abbreviations.is_empty());
         assert!(parsed.suffix_aliases.is_empty());
+    }
+
+    #[test]
+    fn known_keys_match_engine_config_fields() {
+        let value = toml::Value::try_from(EngineConfig::default()).unwrap();
+        let table = value.as_table().unwrap();
+        let mut actual: Vec<&str> = table.keys().map(String::as_str).collect();
+        let mut expected: Vec<&str> = KNOWN_KEYS.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn load_or_default_salvages_valid_keys_and_defaults_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+weight_exact_dir = 5.5
+weight_exact_dr = 9.0
+weight_global = nan
+weight_markov = -2.0
+max_suggestions = "many"
+auto_cd = true
+"#,
+        )
+        .unwrap();
+        let cfg = EngineConfig::load_or_default(&cfg_path);
+        let def = EngineConfig::default();
+        assert_eq!(cfg.weight_exact_dir, 5.5);
+        assert_eq!(cfg.weight_global, def.weight_global);
+        assert_eq!(cfg.weight_markov, def.weight_markov);
+        assert_eq!(cfg.max_suggestions, def.max_suggestions);
+        assert!(cfg.auto_cd);
     }
 }

@@ -75,6 +75,14 @@ fn read_existing_profile_checked(target: &Path) -> Result<Option<String>, String
                 sanitize_terminal_path(target)
             ));
         }
+        if let Some(euid) = gesh_engine::fs_util::current_euid() {
+            if fstat_meta.uid() != euid || lstat_meta.uid() != euid {
+                return Err(format!(
+                    "Perfil '{}' não pertence ao usuário atual.",
+                    sanitize_terminal_path(target)
+                ));
+            }
+        }
     }
     #[cfg(not(unix))]
     let _ = lstat_meta;
@@ -119,24 +127,55 @@ pub fn save_env_profile(
     };
 
     let serialized = serialize_dotenv(&final_entries)?;
-    atomic_write_bytes(&target, serialized.as_bytes(), Some(0o600))
-        .map_err(|err| format!("Erro ao gravar perfil '{}': {err}", sanitize_terminal_path(&target)))?;
+    atomic_write_bytes(&target, serialized.as_bytes(), Some(0o600)).map_err(|err| {
+        format!(
+            "Erro ao gravar perfil '{}': {err}",
+            sanitize_terminal_path(&target)
+        )
+    })?;
     Ok(target)
+}
+
+fn validate_envs_dir_if_exists(envs_dir: &Path) -> Result<(), String> {
+    let meta = match fs::symlink_metadata(envs_dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(format!(
+                "Erro ao inspecionar diretório de perfis '{}': {err}",
+                sanitize_terminal_path(envs_dir)
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "Diretório de perfis '{}' não pode ser um symlink ou não-diretório.",
+            sanitize_terminal_path(envs_dir)
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Some(euid) = gesh_engine::fs_util::current_euid() {
+            if meta.uid() != euid {
+                return Err(format!(
+                    "Diretório de perfis '{}' não pertence ao usuário atual.",
+                    sanitize_terminal_path(envs_dir)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn load_env_profile(envs_dir: &Path, profile: &str) -> Result<Vec<(String, String)>, String> {
     let path = profile_path_in_dir(envs_dir, profile)?;
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    validate_envs_dir_if_exists(envs_dir)?;
+    let content = match read_existing_profile_checked(&path)? {
+        Some(content) => content,
+        None => {
             return Err(format!(
                 "Perfil '{profile}' não encontrado em {}.",
-                sanitize_terminal_path(&path)
-            ));
-        }
-        Err(err) => {
-            return Err(format!(
-                "Erro ao ler perfil '{}': {err}",
                 sanitize_terminal_path(&path)
             ));
         }

@@ -89,3 +89,86 @@ pub(super) fn encode_key_for_pty(key: KeyEvent) -> Option<([u8; 8], usize)> {
     }
     Some((buf, len))
 }
+
+/// Decodifica formas legadas de setas com modificadores que o crossterm 0.29 não reconhece:
+/// - xterm antigo: `ESC O <m> <A..D>` (4 bytes)
+/// - rxvt Ctrl:    `ESC O <a..d>` (3 bytes)
+/// - rxvt Shift:   `ESC [ <a..d>` (3 bytes)
+/// - rxvt Alt:     `ESC ESC [ <A..D>` (4 bytes)
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn decode_legacy_arrow(buf: &[u8]) -> Option<(KeyEvent, usize)> {
+    let dir_upper = |b: u8| match b {
+        b'A' => Some(KeyCode::Up),
+        b'B' => Some(KeyCode::Down),
+        b'C' => Some(KeyCode::Right),
+        b'D' => Some(KeyCode::Left),
+        _ => None,
+    };
+    let dir_lower = |b: u8| match b {
+        b'a' => Some(KeyCode::Up),
+        b'b' => Some(KeyCode::Down),
+        b'c' => Some(KeyCode::Right),
+        b'd' => Some(KeyCode::Left),
+        _ => None,
+    };
+
+    if buf.len() >= 4 && buf[0] == 0x1b && buf[1] == b'O' && (b'2'..=b'8').contains(&buf[2]) {
+        let code = dir_upper(buf[3])?;
+        let bits = buf[2] - b'1';
+        let mut mods = KeyModifiers::NONE;
+        if (bits & 1) != 0 {
+            mods |= KeyModifiers::SHIFT;
+        }
+        if (bits & 2) != 0 {
+            mods |= KeyModifiers::ALT;
+        }
+        if (bits & 4) != 0 {
+            mods |= KeyModifiers::CONTROL;
+        }
+        return Some((KeyEvent::new(code, mods), 4));
+    }
+
+    if buf.len() >= 3 && buf[0] == 0x1b && buf[1] == b'O' {
+        let code = dir_lower(buf[2])?;
+        return Some((KeyEvent::new(code, KeyModifiers::CONTROL), 3));
+    }
+
+    if buf.len() >= 3 && buf[0] == 0x1b && buf[1] == b'[' {
+        let code = dir_lower(buf[2])?;
+        return Some((KeyEvent::new(code, KeyModifiers::SHIFT), 3));
+    }
+
+    if buf.len() >= 4 && buf[0] == 0x1b && buf[1] == 0x1b && buf[2] == b'[' {
+        let code = dir_upper(buf[3])?;
+        return Some((KeyEvent::new(code, KeyModifiers::ALT), 4));
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_legacy_arrow_maps_xterm_pcc0_and_rxvt_forms() {
+        assert_eq!(
+            decode_legacy_arrow(b"\x1bO5C"),
+            Some((KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), 4))
+        );
+        assert_eq!(
+            decode_legacy_arrow(b"\x1b[c"),
+            Some((KeyEvent::new(KeyCode::Right, KeyModifiers::SHIFT), 3))
+        );
+        assert_eq!(
+            decode_legacy_arrow(b"\x1bOa"),
+            Some((KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL), 3))
+        );
+        assert_eq!(
+            decode_legacy_arrow(b"\x1b\x1b[D"),
+            Some((KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), 4))
+        );
+        assert_eq!(decode_legacy_arrow(b"\x1b[1;5C"), None);
+        assert_eq!(decode_legacy_arrow(b"\x1bO5"), None);
+    }
+}

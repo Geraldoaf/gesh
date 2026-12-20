@@ -127,7 +127,10 @@ fn main() {
                     engine.global_command_count()
                 )),
                 Err(err) => {
-                    eprintln!("Erro ao importar {}: {err}", sanitize_terminal_path(&hist_path));
+                    eprintln!(
+                        "Erro ao importar {}: {err}",
+                        sanitize_terminal_path(&hist_path)
+                    );
                     std::process::exit(1);
                 }
             }
@@ -165,7 +168,10 @@ fn main() {
                     engine.global_command_count()
                 )),
                 Err(err) => {
-                    eprintln!("Erro ao importar {}: {err}", sanitize_terminal_path(&hist_path));
+                    eprintln!(
+                        "Erro ao importar {}: {err}",
+                        sanitize_terminal_path(&hist_path)
+                    );
                     std::process::exit(1);
                 }
             }
@@ -211,7 +217,10 @@ fn main() {
                     engine.global_command_count()
                 )),
                 Err(err) => {
-                    eprintln!("Erro ao importar {}: {err}", sanitize_terminal_path(&hist_path));
+                    eprintln!(
+                        "Erro ao importar {}: {err}",
+                        sanitize_terminal_path(&hist_path)
+                    );
                     std::process::exit(1);
                 }
             }

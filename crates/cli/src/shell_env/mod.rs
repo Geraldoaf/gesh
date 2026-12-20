@@ -34,14 +34,20 @@ use std::path::{Path, PathBuf};
 /// Garante diretório privado (`0700` no Unix) e sanitiza o caminho em mensagens de erro.
 pub fn ensure_private_dir_checked(dir: &Path) -> io::Result<()> {
     fs_util::ensure_private_dir(dir).map_err(|err| {
-        io::Error::new(err.kind(), sanitize_terminal_text(&err.to_string()).into_owned())
+        io::Error::new(
+            err.kind(),
+            sanitize_terminal_text(&err.to_string()).into_owned(),
+        )
     })
 }
 
 /// Grava bytes atomicamente criando o diretório pai (privado `0700` quando `unix_mode == Some(0o600)`).
 pub fn atomic_write_bytes(path: &Path, bytes: &[u8], unix_mode: Option<u32>) -> io::Result<()> {
     fs_util::atomic_write_bytes(path, bytes, unix_mode, true).map_err(|err| {
-        io::Error::new(err.kind(), sanitize_terminal_text(&err.to_string()).into_owned())
+        io::Error::new(
+            err.kind(),
+            sanitize_terminal_text(&err.to_string()).into_owned(),
+        )
     })
 }
 

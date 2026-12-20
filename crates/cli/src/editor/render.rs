@@ -1,4 +1,4 @@
-use super::text::{find_command_word_at_cursor, sanitize_ghost_suffix};
+use super::text::{find_command_word_at_cursor, sanitize_buffer_view, sanitize_ghost_suffix};
 use super::{GhostSuffix, InlineCandidate, LineEditor};
 use crate::completion::suggest_inline_paths_with_home;
 use gesh_engine::{Engine, Suggestion};
@@ -32,12 +32,15 @@ impl LineEditor {
         }
 
         if let Some(line) = final_line {
+            let safe_line = sanitize_buffer_view(line, line.len()).0;
+            let start = self.render_buf.len();
             if highlight {
                 self.highlighter
-                    .highlight_into(line, pwd, &mut self.render_buf);
+                    .highlight_into(safe_line.as_ref(), pwd, &mut self.render_buf);
             } else {
-                self.render_buf.push_str(line);
+                self.render_buf.push_str(safe_line.as_ref());
             }
+            expand_lf_to_crlf_in_place(&mut self.render_buf, start);
         }
         self.render_buf.push_str("\r\n\x1b[?2026l");
         out.write_all(self.render_buf.as_bytes())?;
@@ -121,6 +124,9 @@ impl LineEditor {
     /// Sufixo da sugestão atualmente selecionada (a parte que aparece em cinza).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn current_ghost_suffix(&self) -> Option<&str> {
+        if self.cursor != self.buffer.len() {
+            return None;
+        }
         Self::ghost_suffix_from(
             &self.suggestions,
             self.suggestion_idx,
@@ -130,7 +136,6 @@ impl LineEditor {
         )
     }
 
-    /// Insere texto colado via *bracketed paste* sem executar quebras de linha acidentalmente.
     /// Renderiza o buffer com syntax highlighting + ghost text + overlays abaixo do prompt.
     pub fn render<W: Write>(
         &mut self,
@@ -155,28 +160,27 @@ impl LineEditor {
             self.render_buf.push_str("\x1b8\x1b[0J");
         }
 
-        // Buffer com syntax highlighting
+        // Buffer com syntax highlighting — visão sanitizada: ESC/OSC/CSI/C1
+        // colados nunca são reemitidos ao terminal (mesma regra do ghost text)
+        let (view, view_cursor) = sanitize_buffer_view(&self.buffer, self.cursor);
+        let hl_start = self.render_buf.len();
         self.highlighter
-            .highlight_into(&self.buffer, pwd, &mut self.render_buf);
+            .highlight_into(view.as_ref(), pwd, &mut self.render_buf);
+        expand_lf_to_crlf_in_place(&mut self.render_buf, hl_start);
 
-        // Ghost text em cinza escuro (suprimido enquanto pager ou busca estiver aberta)
+        // Ghost text em cinza escuro (suprimido fora do fim da linha ou com overlay aberto)
         let mut badge_count: Option<(usize, usize)> = None;
-        let ghost_suffix: Option<&str> =
-            if show_ghost && !self.pager.is_active() && !self.search_ui.is_active() {
-                if let Some(sug) = self.suggestions.get(self.suggestion_idx) {
-                    if let Some(suffix) = sug.command.strip_prefix(&self.buffer) {
-                        if self.suggestions.len() > 1 {
-                            badge_count = Some((self.suggestion_idx + 1, self.suggestions.len()));
-                        }
-                        Some(suffix)
-                    } else if let Some(cand) = self.inline_candidates.get(self.inline_idx) {
-                        if self.inline_candidates.len() > 1 {
-                            badge_count = Some((self.inline_idx + 1, self.inline_candidates.len()));
-                        }
-                        Some(cand.ghost_suffix())
-                    } else {
-                        None
+        let ghost_suffix: Option<&str> = if show_ghost
+            && self.cursor == self.buffer.len()
+            && !self.pager.is_active()
+            && !self.search_ui.is_active()
+        {
+            if let Some(sug) = self.suggestions.get(self.suggestion_idx) {
+                if let Some(suffix) = sug.command.strip_prefix(&self.buffer) {
+                    if self.suggestions.len() > 1 {
+                        badge_count = Some((self.suggestion_idx + 1, self.suggestions.len()));
                     }
+                    Some(suffix)
                 } else if let Some(cand) = self.inline_candidates.get(self.inline_idx) {
                     if self.inline_candidates.len() > 1 {
                         badge_count = Some((self.inline_idx + 1, self.inline_candidates.len()));
@@ -185,9 +189,17 @@ impl LineEditor {
                 } else {
                     None
                 }
+            } else if let Some(cand) = self.inline_candidates.get(self.inline_idx) {
+                if self.inline_candidates.len() > 1 {
+                    badge_count = Some((self.inline_idx + 1, self.inline_candidates.len()));
+                }
+                Some(cand.ghost_suffix())
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
 
         let mut badge_range: Option<(usize, usize)> = None;
         let sanitized_ghost = ghost_suffix.map(sanitize_ghost_suffix);
@@ -206,18 +218,10 @@ impl LineEditor {
         }
 
         // Calcula geometria multi-linha / unicode-width
-        let (before_row, before_col) = advance_cursor_pos(
-            0,
-            self.prompt_col,
-            &self.buffer[..self.cursor],
-            self.term_cols,
-        );
-        let (mut end_row, mut end_col) = advance_cursor_pos(
-            before_row,
-            before_col,
-            &self.buffer[self.cursor..],
-            self.term_cols,
-        );
+        let (before_row, before_col) =
+            advance_cursor_pos(0, self.prompt_col, &view[..view_cursor], self.term_cols);
+        let (mut end_row, mut end_col) =
+            advance_cursor_pos(before_row, before_col, &view[view_cursor..], self.term_cols);
         if let Some(ref suffix) = sanitized_ghost {
             (end_row, end_col) = advance_cursor_pos(end_row, end_col, suffix, self.term_cols);
             if let Some((start, end)) = badge_range {
@@ -231,7 +235,7 @@ impl LineEditor {
         }
         let _ = end_col;
 
-        let has_after_cursor = self.cursor < self.buffer.len()
+        let has_after_cursor = view_cursor < view.len()
             || sanitized_ghost.as_deref().is_some_and(|s| !s.is_empty())
             || badge_range.is_some();
         let (cur_row, cur_col) =
@@ -260,7 +264,7 @@ impl LineEditor {
 
         // Reposiciona o cursor exatamente no offset `self.cursor`
         if !self.ever_scrolled_below && cur_row == 0 && phys_end_row == 0 {
-            let width_before = self.buffer[..self.cursor].width();
+            let width_before = view[..view_cursor].width();
             self.render_buf.push_str("\x1b8");
             if width_before > 0 {
                 let _ = write!(self.render_buf, "\x1b[{width_before}C");
@@ -343,3 +347,19 @@ pub(super) fn normalize_cursor_target(
     }
 }
 
+/// Em raw mode (`~OPOST`), `\n` puro move o cursor para baixo sem retornar à coluna 0.
+/// Converte `\n` para `\r\n` no trecho recém-adicionado a `buf` a partir de `start`.
+fn expand_lf_to_crlf_in_place(buf: &mut String, start: usize) {
+    if !buf[start..].contains('\n') {
+        return;
+    }
+    let tail = buf.split_off(start);
+    buf.reserve(tail.len() + 4);
+    for ch in tail.chars() {
+        if ch == '\n' {
+            buf.push_str("\r\n");
+        } else {
+            buf.push(ch);
+        }
+    }
+}

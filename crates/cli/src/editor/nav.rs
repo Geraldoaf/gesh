@@ -1,4 +1,4 @@
-use super::text::find_command_word_at_cursor;
+use super::text::{find_command_word_at_cursor, quote_completed_path};
 use super::LineEditor;
 use crate::completion::{complete_path_detailed_with_home, PathCandidate};
 use gesh_engine::Engine;
@@ -24,6 +24,7 @@ impl LineEditor {
                                 display: cmd.clone(),
                                 replacement: cmd,
                                 is_dir: false,
+                                is_command: true,
                             })
                             .collect();
                         return Some((cands, start));
@@ -55,6 +56,7 @@ impl LineEditor {
                                 display: cmd.clone(),
                                 replacement: cmd,
                                 is_dir: false,
+                                is_command: true,
                             })
                             .collect();
                         return Some((cands, start));
@@ -75,8 +77,13 @@ impl LineEditor {
         } else if let Some(cand) = self.inline_candidates.get(self.inline_idx).cloned() {
             let end = self.cursor.min(self.buffer.len());
             let start = cand.token_start.min(end);
-            self.buffer.replace_range(start..end, &cand.replacement);
-            self.cursor = start + cand.replacement.len();
+            let repl = if cand.is_command {
+                cand.replacement.clone()
+            } else {
+                quote_completed_path(&cand.replacement)
+            };
+            self.buffer.replace_range(start..end, &repl);
+            self.cursor = start + repl.len();
             self.exit_history_nav();
             self.refresh_suggestions(engine, pwd);
         }

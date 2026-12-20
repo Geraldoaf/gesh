@@ -1,7 +1,7 @@
 use super::text::{
     find_command_word_at_cursor, next_char_boundary, next_word_boundary, prev_char_boundary,
-    prev_word_boundary, resolve_path_for_pwd_with_home, sanitize_pasted_text,
-    shell_quote_tilde_safe,
+    prev_word_boundary, quote_completed_path, resolve_path_for_pwd_with_home, sanitize_buffer_view,
+    sanitize_pasted_text, shell_quote_tilde_safe,
 };
 use super::{EditorAction, LineEditor, TabAcceptSnapshot, DOUBLE_TAB_WINDOW};
 use crate::completion::complete_path_detailed_with_home;
@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Instant;
 
 impl LineEditor {
+    /// Insere texto colado via *bracketed paste* sem executar quebras de linha acidentalmente.
     pub fn handle_paste(&mut self, text: &str, engine: &Engine, pwd: &str) {
         self.pager.cancel();
         self.search_ui.cancel();
@@ -55,9 +56,15 @@ impl LineEditor {
         }
 
         match key.code {
+            KeyCode::Enter if shift => {
+                self.insert_newline(engine, pwd);
+            }
             KeyCode::Enter => {
                 self.try_expand_abbreviation(engine, false);
-                let line = self.apply_submit_rewrites(engine, pwd);
+                let line =
+                    sanitize_buffer_view(&self.apply_submit_rewrites(engine, pwd), usize::MAX)
+                        .0
+                        .into_owned();
                 self.reset();
                 return EditorAction::Submit(line);
             }
@@ -157,7 +164,9 @@ impl LineEditor {
     ) -> Option<EditorAction> {
         if self.search_ui.is_active() {
             match self.search_ui.handle_key(key, engine, pwd) {
-                SearchAction::Continue | SearchAction::Cancel => return Some(EditorAction::Continue),
+                SearchAction::Continue | SearchAction::Cancel => {
+                    return Some(EditorAction::Continue)
+                }
                 SearchAction::Accept(cmd) => {
                     self.buffer = cmd;
                     self.cursor = self.buffer.len();
@@ -171,10 +180,16 @@ impl LineEditor {
 
         if self.pager.is_active() {
             let (start, end) = self.pager.token_range();
-            let is_dir = self.pager.selected_candidate().is_some_and(|c| c.is_dir);
+            let (is_dir, is_cmd) = self
+                .pager
+                .selected_candidate()
+                .map_or((false, false), |c| (c.is_dir, c.is_command));
             match self.pager.handle_key(key, self.term_cols) {
                 PagerAction::Continue | PagerAction::Cancel => return Some(EditorAction::Continue),
                 PagerAction::Accept(mut rep) => {
+                    if !is_cmd {
+                        rep = quote_completed_path(&rep);
+                    }
                     if !is_dir {
                         rep.push(' ');
                     }
@@ -196,7 +211,12 @@ impl LineEditor {
         None
     }
 
-    fn handle_ctrl_key(&mut self, code: KeyCode, engine: &Engine, pwd: &str) -> Option<EditorAction> {
+    fn handle_ctrl_key(
+        &mut self,
+        code: KeyCode,
+        engine: &Engine,
+        pwd: &str,
+    ) -> Option<EditorAction> {
         match code {
             KeyCode::Char('r') => {
                 self.exit_token_search();
@@ -209,7 +229,10 @@ impl LineEditor {
             KeyCode::Char('d') => {
                 if self.buffer.is_empty() {
                     return Some(EditorAction::Eof);
-                } else if self.cursor < self.buffer.len() {
+                }
+                // readline `delete-char-or-exit`: apaga o caractere à direita quando
+                // existe; no fim de linha não vazia é no-op explícito por paridade com o Bash.
+                if self.cursor < self.buffer.len() {
                     let next = next_char_boundary(&self.buffer, self.cursor);
                     self.buffer.drain(self.cursor..next);
                     self.exit_history_nav();
@@ -217,11 +240,30 @@ impl LineEditor {
                     self.refresh_suggestions(engine, pwd);
                 }
             }
+            KeyCode::Char('j') => {
+                self.insert_newline(engine, pwd);
+            }
             KeyCode::Char('l') => {
-                self.reset();
+                // Preserva o buffer e o cursor em edição (comportamento padrão do Readline/Bash)
+                self.pager.cancel();
+                self.search_ui.cancel();
                 self.ever_scrolled_below = false;
                 self.last_cursor_row = 0;
                 return Some(EditorAction::ClearScreen);
+            }
+            KeyCode::Char('b') => {
+                self.exit_token_search();
+                if self.cursor > 0 {
+                    self.cursor = prev_char_boundary(&self.buffer, self.cursor);
+                }
+            }
+            KeyCode::Char('f') => {
+                self.exit_token_search();
+                if self.cursor == self.buffer.len() {
+                    self.accept_full_suggestion(engine, pwd);
+                } else {
+                    self.cursor = next_char_boundary(&self.buffer, self.cursor);
+                }
             }
             KeyCode::Char('a') => {
                 self.exit_token_search();
@@ -348,7 +390,13 @@ impl LineEditor {
                         let mut preview = snap.prev_buffer.clone();
                         let end = snap.prev_cursor.min(preview.len());
                         let start = token_start.min(end);
-                        preview.replace_range(start..end, &candidates[0].replacement);
+                        let cand = &candidates[0];
+                        let preview_rep = if cand.is_command {
+                            cand.replacement.clone()
+                        } else {
+                            quote_completed_path(&cand.replacement)
+                        };
+                        preview.replace_range(start..end, &preview_rep);
                         preview != snap.accepted_buffer
                             && format!("{preview} ") != snap.accepted_buffer
                     };
@@ -363,12 +411,14 @@ impl LineEditor {
             }
         }
 
-        let has_tree_prefix = self
-            .suggestions
-            .get(self.suggestion_idx)
-            .and_then(|s| s.command.strip_prefix(&self.buffer))
-            .is_some();
-        let accept_inline = self.cursor == self.buffer.len()
+        let cursor_at_end = self.cursor == self.buffer.len();
+        let has_tree_prefix = cursor_at_end
+            && self
+                .suggestions
+                .get(self.suggestion_idx)
+                .and_then(|s| s.command.strip_prefix(&self.buffer))
+                .is_some();
+        let accept_inline = cursor_at_end
             && self
                 .inline_candidates
                 .get(self.inline_idx)
@@ -400,7 +450,7 @@ impl LineEditor {
         ) {
             if res.candidates.len() == 1 {
                 let cand = &res.candidates[0];
-                let mut rep = cand.replacement.clone();
+                let mut rep = quote_completed_path(&cand.replacement);
                 if !cand.is_dir {
                     rep.push(' ');
                 }
@@ -419,7 +469,7 @@ impl LineEditor {
                 self.pager
                     .open(res.candidates, res.token_start, self.cursor);
             }
-        } else if self.suggestions.get(self.suggestion_idx).is_some() {
+        } else if cursor_at_end && self.suggestions.get(self.suggestion_idx).is_some() {
             let prev_buffer = self.buffer.clone();
             let prev_cursor = self.cursor;
             self.accept_full_suggestion(engine, pwd);
@@ -505,4 +555,11 @@ impl LineEditor {
         self.buffer.clone()
     }
 
+    fn insert_newline(&mut self, engine: &Engine, pwd: &str) {
+        self.exit_token_search();
+        self.buffer.insert(self.cursor, '\n');
+        self.cursor += 1;
+        self.exit_history_nav();
+        self.refresh_suggestions(engine, pwd);
+    }
 }

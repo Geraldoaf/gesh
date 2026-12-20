@@ -53,7 +53,9 @@ pub(crate) fn parse_config_args(args: &[String]) -> Result<ConfigAction, CliErro
             Ok(ConfigAction::Init { force })
         }
         Some("--help" | "-h" | "help") => Ok(ConfigAction::Help),
-        _ => Err(CliError::Usage("Uso: gesh config init [--force]".to_string())),
+        _ => Err(CliError::Usage(
+            "Uso: gesh config init [--force]".to_string(),
+        )),
     }
 }
 
@@ -160,9 +162,7 @@ pub(crate) fn parse_import_args(args: &[String], subcmd: &str) -> Result<ImportA
         if path.is_none() {
             path = Some(PathBuf::from(arg));
         } else {
-            return Err(CliError::Usage(format!(
-                "Uso: gesh {subcmd} [caminho]"
-            )));
+            return Err(CliError::Usage(format!("Uso: gesh {subcmd} [caminho]")));
         }
     }
     Ok(ImportAction::Path(path))
@@ -225,7 +225,6 @@ pub(crate) fn parse_record_args(args: &[String]) -> Result<RecordAction<'_>, Cli
         cmd: args[2].as_str(),
     })
 }
-
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ForgetAction {
@@ -390,7 +389,7 @@ pub(crate) fn parse_gc_args(args: &[String]) -> Result<GcAction, String> {
 fn print_gc_help() {
     out_writeln(
         "Uso: gesh gc [--days <N>] [--max-entries <N>] [--dry-run|-n]\n\n\
-         Poda eventos antigos ou excedentes do histórico (events.jsonl) e recompacta snapshot.bin v3.\n\n\
+         Poda eventos antigos ou excedentes do histórico (events.jsonl) e recompacta snapshot.bin v4.\n\n\
          Opções:\n  \
            --days <N>         Remove eventos mais antigos que N dias\n  \
            --max-entries <N>  Mantém no máximo os N eventos mais recentes\n  \
@@ -422,13 +421,24 @@ pub(crate) fn run_gc_cli(args: &[String]) -> Result<(), CliError> {
     if dry_run {
         let _ = writeln!(out, "gesh gc [dry-run] — Simulação de poda do histórico");
     } else {
-        let _ = writeln!(out, "gesh gc — Histórico podado e snapshot.bin v3 atualizado");
+        let _ = writeln!(
+            out,
+            "gesh gc — Histórico podado e snapshot.bin v4 atualizado"
+        );
     }
     let _ = writeln!(out, "  Eventos antes    : {}", report.before_events);
     let _ = writeln!(out, "  Eventos depois   : {}", report.after_events);
     let _ = writeln!(out, "  Eventos removidos: {}", report.removed_events);
-    let _ = writeln!(out, "  WAL antes        : {}", format_bytes(report.before_bytes));
-    let _ = writeln!(out, "  WAL depois       : {}", format_bytes(report.after_bytes));
+    let _ = writeln!(
+        out,
+        "  WAL antes        : {}",
+        format_bytes(report.before_bytes)
+    );
+    let _ = writeln!(
+        out,
+        "  WAL depois       : {}",
+        format_bytes(report.after_bytes)
+    );
     if dry_run {
         let _ = writeln!(
             out,

@@ -9,7 +9,10 @@ fn svec(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn parse_forget_args_variants() {
-    assert_eq!(parse_forget_args(&svec(&["--help"])), Ok(ForgetAction::Help));
+    assert_eq!(
+        parse_forget_args(&svec(&["--help"])),
+        Ok(ForgetAction::Help)
+    );
     assert_eq!(
         parse_forget_args(&svec(&["--exact", "-n", "secret_cmd"])),
         Ok(ForgetAction::Run {
@@ -51,10 +54,7 @@ fn cli_usage_parsers_return_exit_2_on_syntax_errors() {
     assert_eq!(parse_init_args(&[]), Ok(InitAction::Bash));
     assert_eq!(parse_init_args(&svec(&["bash"])), Ok(InitAction::Bash));
     assert_eq!(parse_init_args(&svec(&["--help"])), Ok(InitAction::Help));
-    assert_eq!(
-        parse_init_args(&svec(&["zsh"])).unwrap_err().exit_code(),
-        2
-    );
+    assert_eq!(parse_init_args(&svec(&["zsh"])).unwrap_err().exit_code(), 2);
 
     assert_eq!(
         parse_config_args(&svec(&["init"])),
@@ -87,7 +87,9 @@ fn cli_usage_parsers_return_exit_2_on_syntax_errors() {
         2
     );
     assert_eq!(
-        parse_record_args(&svec(&["/tmp", "0"])).unwrap_err().exit_code(),
+        parse_record_args(&svec(&["/tmp", "0"]))
+            .unwrap_err()
+            .exit_code(),
         2
     );
 }
@@ -104,8 +106,16 @@ fn init_config_at_is_atomic_0600_and_rejects_symlink_parent() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{symlink, PermissionsExt};
-        let dir_mode = std::fs::symlink_metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
-        let file_mode = std::fs::symlink_metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::symlink_metadata(&cfg_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::symlink_metadata(&cfg_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
 
@@ -115,8 +125,11 @@ fn init_config_at_is_atomic_0600_and_rejects_symlink_parent() {
 
         std::fs::write(&cfg_path, "custom = true\n").unwrap();
         init_config_at(&cfg_path, true).unwrap();
-        let file_mode_after =
-            std::fs::symlink_metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        let file_mode_after = std::fs::symlink_metadata(&cfg_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(file_mode_after, 0o600);
 
         let real_dir = tmp.path().join("real");
@@ -151,7 +164,10 @@ fn report_formatters_sanitize_ansi_and_control_chars() {
     }];
     let suggest_txt = format_suggest_report(&suggestions);
     for line in suggest_txt.lines() {
-        assert!(!line.chars().any(char::is_control), "suggest line: {line:?}");
+        assert!(
+            !line.chars().any(char::is_control),
+            "suggest line: {line:?}"
+        );
     }
 
     let forget = ForgetReport {
